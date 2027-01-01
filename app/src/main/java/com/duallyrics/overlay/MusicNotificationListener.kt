@@ -1,0 +1,210 @@
+package com.duallyrics.overlay
+
+import android.content.ComponentName
+import android.content.Context
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSession
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.SystemClock
+import android.service.notification.NotificationListenerService
+import android.util.Log
+
+class MusicNotificationListener : NotificationListenerService() {
+
+    companion object {
+        private const val TAG = "DualLyricsListener"
+        private const val YT_MUSIC_PACKAGE = "com.google.android.apps.youtube.music"
+
+        @Volatile
+        private var instance: MusicNotificationListener? = null
+
+        fun requestSync(context: Context) {
+            val current = instance
+            if (current != null) {
+                current.refreshActiveSessions()
+            } else {
+                try {
+                    requestRebind(ComponentName(context, MusicNotificationListener::class.java))
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestRebind failed", e)
+                }
+            }
+        }
+    }
+
+    private var sessionManager: MediaSessionManager? = null
+    private val trackedControllers = LinkedHashMap<MediaSession.Token, MediaController>()
+
+    private val controllerCallback = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            publishBestSession()
+        }
+
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            publishBestSession()
+        }
+
+        override fun onSessionDestroyed() {
+            refreshActiveSessions()
+        }
+    }
+
+    private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+        syncControllers(controllers)
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        instance = this
+        val component = ComponentName(this, MusicNotificationListener::class.java)
+        try {
+            sessionManager = getSystemService(MediaSessionManager::class.java)?.also { mgr ->
+                mgr.addOnActiveSessionsChangedListener(sessionsListener, component)
+                syncControllers(mgr.getActiveSessions(component))
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Missing notification listener permission", e)
+        }
+    }
+
+    override fun onListenerDisconnected() {
+        detachAll()
+        if (instance === this) instance = null
+        super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        detachAll()
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    private fun refreshActiveSessions() {
+        val mgr = sessionManager ?: getSystemService(MediaSessionManager::class.java) ?: return
+        val component = ComponentName(this, MusicNotificationListener::class.java)
+        try {
+            syncControllers(mgr.getActiveSessions(component))
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Cannot query active media sessions", e)
+        }
+    }
+
+    private fun detachAll() {
+        try {
+            sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
+        } catch (e: Exception) {
+            Log.w(TAG, "removeOnActiveSessionsChangedListener failed", e)
+        }
+        trackedControllers.values.forEach { ctrl ->
+            try {
+                ctrl.unregisterCallback(controllerCallback)
+            } catch (e: Exception) {
+                Log.w(TAG, "unregisterCallback failed", e)
+            }
+        }
+        trackedControllers.clear()
+    }
+
+    private fun syncControllers(controllers: List<MediaController>?) {
+        val activeList = controllers.orEmpty()
+        val activeTokens = activeList.map { it.sessionToken }.toSet()
+
+        val iterator = trackedControllers.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key !in activeTokens) {
+                try {
+                    entry.value.unregisterCallback(controllerCallback)
+                } catch (e: Exception) {
+                    Log.w(TAG, "unregisterCallback stale controller failed", e)
+                }
+                iterator.remove()
+            }
+        }
+
+        for (ctrl in activeList) {
+            val token = ctrl.sessionToken
+            if (token !in trackedControllers) {
+                try {
+                    ctrl.registerCallback(controllerCallback)
+                    trackedControllers[token] = ctrl
+                } catch (e: Exception) {
+                    Log.w(TAG, "registerCallback failed for ${ctrl.packageName}", e)
+                }
+            }
+        }
+
+        publishBestSession()
+    }
+
+    private fun pickBestController(controllers: Collection<MediaController>): MediaController? {
+        if (controllers.isEmpty()) return null
+
+        fun isPlaying(c: MediaController): Boolean =
+            c.playbackState?.state == PlaybackState.STATE_PLAYING
+
+        fun hasTitle(c: MediaController): Boolean =
+            extractRawTitle(c.metadata).isNotBlank()
+
+        return controllers.firstOrNull { it.packageName == YT_MUSIC_PACKAGE && isPlaying(it) }
+            ?: controllers.firstOrNull { isPlaying(it) && hasTitle(it) }
+            ?: controllers.firstOrNull { it.packageName == YT_MUSIC_PACKAGE && hasTitle(it) }
+            ?: controllers.firstOrNull { it.packageName == YT_MUSIC_PACKAGE }
+            ?: controllers.firstOrNull { hasTitle(it) }
+    }
+
+    private fun extractRawTitle(meta: MediaMetadata?): String {
+        if (meta == null) return ""
+        return meta.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)?.takeIf { it.isNotBlank() }
+            ?: ""
+    }
+
+    private fun extractRawArtist(meta: MediaMetadata?): String {
+        if (meta == null) return ""
+        return meta.getString(MediaMetadata.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)?.takeIf { it.isNotBlank() }
+            ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)?.takeIf { it.isNotBlank() }
+            ?: ""
+    }
+
+    private fun publishBestSession() {
+        val chosen = pickBestController(trackedControllers.values)
+        if (chosen == null) {
+            MusicPlaybackBus.updatePlayback(PlaybackSnapshot())
+            return
+        }
+
+        val meta = chosen.metadata
+        val pb = chosen.playbackState
+        val rawTitle = extractRawTitle(meta)
+        val rawArtist = extractRawArtist(meta)
+
+        if (rawTitle.isBlank()) {
+            MusicPlaybackBus.updatePlayback(PlaybackSnapshot())
+            return
+        }
+
+        val (cleanArtist, cleanTitle) = TrackMetadataCleaner.extractArtistTitle(rawTitle, rawArtist)
+        val duration = (meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+        val track = TrackInfo(title = cleanTitle, artist = cleanArtist, durationMs = duration)
+
+        val playing = pb?.state == PlaybackState.STATE_PLAYING
+        val pos = (pb?.position ?: 0L).coerceAtLeast(0L)
+        val speed = (pb?.playbackSpeed ?: 1.0f).takeIf { it > 0f } ?: 1.0f
+        val updatedAt = (pb?.lastPositionUpdateTime ?: 0L).takeIf { it > 0L }
+            ?: SystemClock.elapsedRealtime()
+
+        MusicPlaybackBus.updatePlayback(
+            PlaybackSnapshot(
+                track = track,
+                isPlaying = playing,
+                positionMs = pos,
+                playbackSpeed = speed,
+                updatedAtElapsedMs = updatedAt
+            )
+        )
+    }
+}

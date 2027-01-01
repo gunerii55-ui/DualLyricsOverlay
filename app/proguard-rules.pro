@@ -1,0 +1,1 @@
+# DualLyrics proguard rules
