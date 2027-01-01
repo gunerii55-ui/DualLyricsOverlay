@@ -113,9 +113,10 @@ class LyricsRepository(private val context: Context) {
         } else {
             "https://lrclib.net/api/get?artist_name=$artistEnc&track_name=$titleEnc"
         }
-        executeGet(getUrl)?.let { body ->
+        val getBody = executeGet(getUrl)
+        if (getBody != null) {
             try {
-                val synced = JSONObject(body).optString("syncedLyrics", "")
+                val synced = JSONObject(getBody).optString("syncedLyrics", "")
                 if (synced.isNotBlank()) return synced
             } catch (e: Exception) {
                 Log.w(TAG, "Failed parsing /api/get response", e)
