@@ -14,7 +14,7 @@ data class OverlayConfig(
     val textOpacity: Float = 1.0f,
     val haloStrength: HaloStrength = HaloStrength.BALANCED,
     val displayMode: DisplayMode = DisplayMode.AUTO,
-    val autoHideOnPause: Boolean = true,
+    val autoHideOnPause: Boolean = false,
     val pauseHideDelaySec: Int = 4,
     val syncOffsetMs: Long = 0L,
     val autoLockOnUndock: Boolean = false
@@ -74,7 +74,7 @@ object OverlaySettingsStore {
         val rawOpacity = prefs.getFloat(KEY_TEXT_OPACITY, 1.0f)
         val rawHalo = prefs.getString(KEY_HALO_STRENGTH, HaloStrength.BALANCED.name)
         val rawMode = prefs.getString(KEY_DISPLAY_MODE, DisplayMode.AUTO.name)
-        val autoHide = prefs.getBoolean(KEY_AUTO_HIDE_ON_PAUSE, true)
+        val autoHide = prefs.getBoolean(KEY_AUTO_HIDE_ON_PAUSE, false)
         val rawDelay = prefs.getInt(KEY_PAUSE_HIDE_DELAY_SEC, 4)
         val rawSyncOffset = prefs.getLong(KEY_SYNC_OFFSET_MS, 0L)
         val autoLockOnUndock = prefs.getBoolean(KEY_AUTO_LOCK_ON_UNDOCK, false)

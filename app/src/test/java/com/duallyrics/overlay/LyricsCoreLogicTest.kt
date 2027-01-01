@@ -320,4 +320,173 @@ class LyricsCoreLogicTest {
         assertTrue(trFallback.showOriginal)
         assertFalse(trFallback.showTurkish)
     }
+
+    @Test
+    fun metadataCleaner_extractSearchCandidatesSplitsChannelUploads() {
+        val sefo = TrackMetadataCleaner.extractSearchCandidates("Sefo - Bilmem Mi? (Official Video)", "netd müzik")
+        assertEquals("Sefo" to "Bilmem Mi?", sefo.first())
+        assertTrue(sefo.contains("netd müzik" to "Sefo - Bilmem Mi?"))
+
+        val zeynep = TrackMetadataCleaner.extractSearchCandidates("Zeynep Bastık - Lan", "DMC")
+        assertEquals("Zeynep Bastık" to "Lan", zeynep.first())
+
+        val simge = TrackMetadataCleaner.extractSearchCandidates("Simge - Aşkın Olayım", "Poll Production")
+        assertEquals("Simge" to "Aşkın Olayım", simge.first())
+
+        val eminem = TrackMetadataCleaner.extractSearchCandidates("Eminem - Mockingbird [Official Music Video]", "EminemMusic")
+        assertEquals("Eminem" to "Mockingbird", eminem.first())
+
+        val kaan = TrackMetadataCleaner.extractSearchCandidates("Kaan Boşnak - Bırakma Kendini (Official Video)", "SonyMusicTürkiye")
+        assertEquals("Kaan Boşnak" to "Bırakma Kendini", kaan.first())
+
+        // Also supports en-dash and em-dash separators and blank artist
+        val enDash = TrackMetadataCleaner.extractSearchCandidates("Sefo – Bilmem Mi? | Official Video", "")
+        assertEquals("Sefo" to "Bilmem Mi?", enDash.first())
+
+        val emDash = TrackMetadataCleaner.extractSearchCandidates("Tarkan — Kuzu Kuzu (Akustik Versiyon)", "netd müzik")
+        assertEquals("Tarkan" to "Kuzu Kuzu", emDash.first())
+
+        // Same artist on both rawArtist and Left still keeps split candidate as fallback
+        val sameArtist = TrackMetadataCleaner.extractSearchCandidates(
+            "Arctic Monkeys - Do I Wanna Know? (Official Video)",
+            "Arctic Monkeys"
+        )
+        assertTrue(sameArtist.contains("Arctic Monkeys" to "Do I Wanna Know?"))
+
+        // Clean standard Spotify/YTM metadata deduplicates to single candidate
+        assertEquals(
+            listOf("Sefo" to "Bilmem Mi?"),
+            TrackMetadataCleaner.extractSearchCandidates("Bilmem Mi?", "Sefo")
+        )
+
+        // Real titles containing keywords like "Live" / "Cover" / "Up" / "1999" must still split
+        val oasis = TrackMetadataCleaner.extractSearchCandidates(
+            "Oasis - Live Forever (Official HD Remastered Video)",
+            "Oasis"
+        )
+        assertTrue(oasis.contains("Oasis" to "Live Forever"))
+
+        val bruce = TrackMetadataCleaner.extractSearchCandidates(
+            "Bruce Springsteen - Cover Me (Official Audio)",
+            "Bruce Springsteen"
+        )
+        assertTrue(bruce.contains("Bruce Springsteen" to "Cover Me"))
+
+        assertEquals(
+            "Lin Pesto" to "Maazallah",
+            TrackMetadataCleaner.extractSearchCandidates(
+                "Lin Pesto - Maazallah (YGA) (Official Audio) #SON",
+                "Lin Pesto Channel"
+            ).first()
+        )
+        assertTrue(
+            TrackMetadataCleaner.extractSearchCandidates("Prince - 1999", "Label")
+                .first() == ("Prince" to "1999")
+        )
+        assertTrue(
+            TrackMetadataCleaner.extractSearchCandidates("Cardi B - Up", "Label")
+                .first() == ("Cardi B" to "Up")
+        )
+    }
+
+    @Test
+    fun metadataCleaner_doesNotSplitEditionSuffixesAsArtistTitle() {
+        val stromae = TrackMetadataCleaner.extractSearchCandidates("Alors on danse - Radio Edit", "Stromae")
+        assertEquals(listOf("Stromae" to "Alors on danse"), stromae)
+        assertFalse(stromae.any { it.first == "Alors on danse" })
+
+        val duman = TrackMetadataCleaner.extractSearchCandidates("Senden Daha Güzel - Akustik", "Duman")
+        assertEquals(listOf("Duman" to "Senden Daha Güzel"), duman)
+
+        val tarkan = TrackMetadataCleaner.extractSearchCandidates("Kuzu Kuzu - Remix", "Tarkan")
+        assertEquals(listOf("Tarkan" to "Kuzu Kuzu"), tarkan)
+
+        val live = TrackMetadataCleaner.extractSearchCandidates("Song - Canlı", "Artist")
+        assertEquals(listOf("Artist" to "Song"), live)
+    }
+
+    @Test
+    fun metadataCleaner_stripsPipeTurkishIntlTagsAndAllParentheticals() {
+        assertEquals("Song", TrackMetadataCleaner.cleanTitle("Song | Official Video"))
+        assertEquals("Artist - Song", TrackMetadataCleaner.cleanTitle("Artist - Song (Official Video) | netd müzik"))
+        assertEquals(
+            "Lin Pesto - Maazallah (YGA)",
+            TrackMetadataCleaner.cleanTitle("Lin Pesto - Maazallah (YGA) (Official Audio) #SON")
+        )
+        assertEquals(
+            "Song",
+            TrackMetadataCleaner.cleanTitle("Song (Official Video Remastered) #tag1 #tag2")
+        )
+        assertEquals(
+            "Oasis - Live Forever",
+            TrackMetadataCleaner.cleanTitle("Oasis - Live Forever (Official HD Remastered Video)")
+        )
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.cleanTitle("Bilmem Mi? - Radio Edit"))
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.cleanTitle("Bilmem Mi? - Akustik"))
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.cleanTitle("Bilmem Mi? - Canlı"))
+        assertEquals("Live Forever", TrackMetadataCleaner.cleanTitle("Live Forever"))
+        assertEquals("Oasis - Live Forever", TrackMetadataCleaner.cleanTitle("Oasis - Live Forever"))
+
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.stripFeaturingAndEditions("Bilmem Mi? (Akustik)"))
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.stripFeaturingAndEditions("Bilmem Mi? (Canlı)"))
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.stripFeaturingAndEditions("Bilmem Mi? (Canli)"))
+        assertEquals("Bilmem Mi?", TrackMetadataCleaner.stripFeaturingAndEditions("Bilmem Mi? (Konser Kaydı)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Türkçe Versiyon)"))
+        assertEquals("Papaoutai", TrackMetadataCleaner.stripFeaturingAndEditions("Papaoutai (Clip Officiel)"))
+        assertEquals("Despacito", TrackMetadataCleaner.stripFeaturingAndEditions("Despacito (Video Oficial)"))
+        assertEquals(
+            "Lose Yourself",
+            TrackMetadataCleaner.stripFeaturingAndEditions("Lose Yourself (From \"8 Mile\" Soundtrack)")
+        )
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (OST)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Club Remix)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Original Mix)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Radio Edit)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Unplugged)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Live Sessions)"))
+        assertEquals("Song", TrackMetadataCleaner.stripFeaturingAndEditions("Song (Cover)"))
+
+        assertEquals(
+            "Lose Yourself",
+            TrackMetadataCleaner.stripAllParentheticals("Lose Yourself (From \"8 Mile\" Soundtrack)")
+        )
+        assertEquals("Судно", TrackMetadataCleaner.stripAllParentheticals("Судно (Борис Рыжий)"))
+        assertEquals("アイドル", TrackMetadataCleaner.stripAllParentheticals("アイドル (Idol)"))
+        assertEquals("(Only Parens)", TrackMetadataCleaner.stripAllParentheticals("(Only Parens)"))
+
+        val molchat = TrackMetadataCleaner.extractSearchCandidates("Судно (Борис Рыжий)", "Molchat Doma")
+        assertEquals("Molchat Doma" to "Судно (Борис Рыжий)", molchat[0])
+        assertEquals("Molchat Doma" to "Судно", molchat[1])
+
+        val yoasobi = TrackMetadataCleaner.extractSearchCandidates("アイドル (Idol)", "YOASOBI")
+        assertEquals("YOASOBI" to "アイドル (Idol)", yoasobi[0])
+        assertEquals("YOASOBI" to "アイドル", yoasobi[1])
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_extractVideoIdsDeduplicatesAndEnforcesLimit() {
+        val searchJson = """
+            {
+              "items": [
+                {"videoId": "bad"},
+                {"videoId": "E7T5p2H_U_k"},
+                {"videoId": "E7T5p2H_U_k"},
+                {"videoId": "a4O-abCXsfA"},
+                {"videoId": "MDWUyOcmN3c"},
+                {"videoId": "z99_00AAbb1"}
+              ]
+            }
+        """.trimIndent()
+
+        assertEquals(
+            listOf("E7T5p2H_U_k", "a4O-abCXsfA", "MDWUyOcmN3c"),
+            YouTubeTimedLyricsParser.extractVideoIds(searchJson, limit = 3)
+        )
+        assertEquals(
+            listOf("E7T5p2H_U_k"),
+            YouTubeTimedLyricsParser.extractVideoIds(searchJson, limit = 1)
+        )
+        assertTrue(YouTubeTimedLyricsParser.extractVideoIds(searchJson, limit = 0).isEmpty())
+        assertEquals("E7T5p2H_U_k", YouTubeTimedLyricsParser.extractVideoId(searchJson))
+    }
 }

@@ -9,12 +9,33 @@ import java.util.Locale
 object TrackMetadataCleaner {
 
     private val albumSeparatorRegex = Regex("""\s*[•·]\s*.*$""")
+    private val pipeSuffixRegex = Regex("""\s*\|\s*.*$""")
+    private val trailingHashtagRegex = Regex("""(?:\s+#[\p{L}\p{N}_]+)+\s*$""")
     private val titleBracketNoiseRegex = Regex(
-        """\s*[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|lyrics|hd\s*video|4k\s*video|mv)|lyric\s*video|lyrics|audio|hd|4k|hq|remaster(?:ed)?(?:\s*\d{4})?|music\s*video)\s*[\)\]]""",
+        """\s*[\(\[]\s*(?:official\b[^\)\]]*|lyric\s*video|lyrics|audio|clip\s*officiel|video\s*oficial|hd|4k|hq|remaster(?:ed)?(?:\s*\d{4})?|music\s*video)\s*[\)\]]""",
         RegexOption.IGNORE_CASE
     )
     private val titleDashNoiseRegex = Regex(
-        """\s*[-–—]\s*(?:remaster(?:ed)?(?:\s*\d{4})?|official\s*(?:music\s*)?(?:video|audio|lyric\s*video))\s*$""",
+        """\s*[-–—]\s*(?:""" +
+            """remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?""" +
+            """|official\s*(?:music\s*)?(?:video|audio|lyric\s*video|lyrics|clip|mv|visualizer|hd\s*video|4k\s*video)""" +
+            """|lyric\s*video|lyrics|music\s*video|clip\s*officiel|video\s*oficial|audio""" +
+            """|radio\s*edit""" +
+            """|akustik(?:\s+.*)?|acoustic(?:\s+(?:version|session|sessions|live|cover).*)?""" +
+            """|canl[ıiİI](?:\s+.*)?|live(?:\s+(?:at|in|from|on|version|versiyon|sessions?|performans|konser|acoustic|akustik|\d{4}).*)?""" +
+            """|konser(?:\s+.*)?""" +
+            """|t[üuÜU]rk[çcÇC]e(?:\s+.*)?""" +
+            """|from\s+.*soundtrack.*|soundtrack|ost""" +
+            """|cover(?:\s+(?:version|versiyon|by\s+.*))?|remix(?:\s+.*)?""" +
+            """|(?:(?:original|extended|club|radio)\s+)?mix""" +
+            """|(?:(?:radio|extended|club|single|album)\s+)?edit""" +
+            """|(?:(?:original|extended|single|album|acoustic|akustik|t[üuÜU]rk[çcÇC]e)\s+)?(?:version|versiyon)""" +
+            """|unplugged(?:\s+.*)?""" +
+            """|(?:(?:acoustic|live|akustik|canl[ıiİI])\s+)?sessions?""" +
+            """|slowed(?:\s+.*)?|sped\s*up(?:\s+.*)?|speed\s*up(?:\s+.*)?|nightcore""" +
+            """|instrumental""" +
+            """|prod\..*""" +
+            """)\s*$""",
         RegexOption.IGNORE_CASE
     )
     private val bracketedFeatRegex = Regex(
@@ -22,9 +43,48 @@ object TrackMetadataCleaner {
         RegexOption.IGNORE_CASE
     )
     private val bracketedEditionRegex = Regex(
-        """\s*[\(\[]\s*(?:slowed(?:\s*[^\)\]]*)?|sped\s*up(?:\s*[^\)\]]*)?|speed\s*up(?:\s*[^\)\]]*)?|nightcore|explicit|clean|radio\s*edit|bonus\s*track|live(?:\s+[^\)\]]*)?|deluxe(?:\s+[^\)\]]*)?|extended(?:\s+(?:mix|version|edit))?|acoustic(?:\s+version)?|instrumental|album\s*version|single\s*version|original\s*mix|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?)\s*[\)\]]""",
+        """\s*[\(\[]\s*(?:""" +
+            """slowed(?:\s*[^\)\]]*)?""" +
+            """|sped\s*up(?:\s*[^\)\]]*)?""" +
+            """|speed\s*up(?:\s*[^\)\]]*)?""" +
+            """|nightcore""" +
+            """|explicit|clean""" +
+            """|radio\s*edit""" +
+            """|bonus\s*track""" +
+            """|live(?:\s+[^\)\]]*)?""" +
+            """|deluxe(?:\s+[^\)\]]*)?""" +
+            """|extended(?:\s+(?:mix|version|edit))?""" +
+            """|acoustic(?:\s+(?:version|sessions?|live|cover))?""" +
+            """|akustik(?:\s+[^\)\]]*)?""" +
+            """|canl[ıiİI](?:\s+[^\)\]]*)?""" +
+            """|konser(?:\s+[^\)\]]*)?""" +
+            """|t[üuÜU]rk[çcÇC]e(?:\s+[^\)\]]*)?""" +
+            """|clip\s*officiel(?:\s+[^\)\]]*)?""" +
+            """|video\s*oficial(?:\s+[^\)\]]*)?""" +
+            """|from\s+[^\)\]]*soundtrack[^\)\]]*""" +
+            """|(?:[^\)\]]*\s+)?\bsoundtrack\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bost\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bcover\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bremix\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bmix\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bedit\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\b(?:version|versiyon)\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bunplugged\b(?:\s+[^\)\]]*)?""" +
+            """|(?:[^\)\]]*\s+)?\bsessions?\b(?:\s+[^\)\]]*)?""" +
+            """|instrumental""" +
+            """|original\s*mix""" +
+            """|album\s*version|single\s*version""" +
+            """|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?""" +
+            """|prod\.[^\)\]]*""" +
+            """)\s*[\)\]]""",
         RegexOption.IGNORE_CASE
     )
+    private val anyParentheticalRegex = Regex("""\s*(?:\([^()]*\)|\[[^\[\]]*\])""")
+    private val titleArtistSplitRegex = Regex("""^(.+?)\s+[-–—]\s+(.+)$""")
+    private val editionPhraseRegex = run {
+        val kw = """(?:radio|remaster(?:ed)?|official|akustik|acoustic|live|canl[ıiİI]|remix|slowed|reverb|sped\s*up|speed\s*up|instrumental|clip|officiel|oficial|music|video|audio|konser|ost|soundtrack|unplugged|cover|version|versiyon|edit|mix|sessions?|t[üuÜU]rk[çcÇC]e|prod\.?|extended|original|club|single|album|deluxe|special|bonus|track|hd|4k|hq|lyric|lyrics|visualizer|mv)"""
+        Regex("""^(?:\d{4}\s+)?$kw(?:(?:\s*\+\s*|\s+)(?:$kw|\d{4}))*$""", RegexOption.IGNORE_CASE)
+    }
     private val trailingFeatRegex = Regex(
         """\s+(?:feat\.?|ft\.?|featuring)\s+.*$""",
         RegexOption.IGNORE_CASE
@@ -76,10 +136,31 @@ object TrackMetadataCleaner {
 
     fun cleanTitle(raw: String): String {
         var cleaned = raw.trim()
+        val withoutPipe = pipeSuffixRegex.replace(cleaned, "").trim()
+        if (withoutPipe.isNotEmpty()) {
+            cleaned = withoutPipe
+        }
+        val withoutHashtags = trailingHashtagRegex.replace(cleaned, "").trim()
+        if (withoutHashtags.isNotEmpty()) {
+            cleaned = withoutHashtags
+        }
         cleaned = titleBracketNoiseRegex.replace(cleaned, "")
         cleaned = titleDashNoiseRegex.replace(cleaned, "")
         cleaned = multiSpaceRegex.replace(cleaned, " ").trim()
         return cleaned
+    }
+
+    fun stripAllParentheticals(title: String): String {
+        val base = title.trim()
+        if (base.isEmpty()) return ""
+        var cleaned = base
+        var prev: String
+        do {
+            prev = cleaned
+            cleaned = anyParentheticalRegex.replace(cleaned, "")
+        } while (cleaned != prev)
+        cleaned = multiSpaceRegex.replace(cleaned, " ").trim()
+        return cleaned.ifBlank { base }
     }
 
     fun stripFeaturingAndEditions(title: String): String {
@@ -138,6 +219,54 @@ object TrackMetadataCleaner {
             }
         }
         return false
+    }
+
+    fun extractSearchCandidates(rawTitle: String, rawArtist: String): List<Pair<String, String>> {
+        val cleanedArtist = cleanArtist(rawArtist)
+        val cleanedTitle = cleanTitle(rawTitle)
+        val baseArtist = primaryArtist(cleanedArtist)
+        val strippedTitle = stripFeaturingAndEditions(cleanedTitle)
+        val noParensTitle = stripAllParentheticals(cleanedTitle)
+
+        var splitPair: Pair<String, String>? = null
+        val splitMatch = titleArtistSplitRegex.matchEntire(cleanedTitle)
+        if (splitMatch != null) {
+            val leftRaw = splitMatch.groupValues[1].trim()
+            val rightRaw = splitMatch.groupValues[2].trim()
+            val rightNoParens = stripAllParentheticals(rightRaw)
+            if (leftRaw.isNotEmpty() && rightNoParens.isNotEmpty() &&
+                !editionPhraseRegex.matches(rightNoParens)
+            ) {
+                splitPair = primaryArtist(leftRaw) to rightNoParens
+            }
+        }
+
+        val results = ArrayList<Pair<String, String>>(4)
+        val seen = HashSet<Pair<String, String>>(4)
+        fun addCandidate(artist: String, title: String) {
+            val normArtist = artist.trim()
+            val normTitle = title.trim()
+            if (normTitle.isEmpty()) return
+            val dedupKey = normArtist.lowercase(Locale.ROOT) to normTitle.lowercase(Locale.ROOT)
+            if (seen.add(dedupKey)) {
+                results.add(normArtist to normTitle)
+            }
+        }
+
+        // 1. Channel/label upload split goes FIRST when rawArtist is blank or differs from Left
+        if (splitPair != null && (cleanedArtist.isBlank() || !artistMatches(cleanedArtist, splitPair.first))) {
+            addCandidate(splitPair.first, splitPair.second)
+        }
+        // 2. Primary artist + featuring/edition-stripped title
+        addCandidate(baseArtist, strippedTitle)
+        // 3. Primary artist + parenthetical-stripped title
+        addCandidate(baseArtist, noParensTitle)
+        // 4. Split candidate as fallback if it wasn't prioritized first
+        if (splitPair != null) {
+            addCandidate(splitPair.first, splitPair.second)
+        }
+
+        return results.ifEmpty { listOf(cleanedArtist to cleanedTitle) }
     }
 
     fun extractArtistTitle(rawTitle: String, rawArtist: String): Pair<String, String> {
@@ -393,8 +522,18 @@ object YouTubeTimedLyricsParser {
     private val descShelfStartRegex = Regex(""""musicDescriptionShelfRenderer"\s*:\s*\{""")
     private const val INSTRUMENTAL_GAP_MS = 3500L
 
+    fun extractVideoIds(searchJson: String, limit: Int = 3): List<String> {
+        if (limit <= 0 || searchJson.isEmpty()) return emptyList()
+        val seen = LinkedHashSet<String>(limit)
+        for (match in videoIdRegex.findAll(searchJson)) {
+            seen.add(match.groupValues[1])
+            if (seen.size >= limit) break
+        }
+        return seen.toList()
+    }
+
     fun extractVideoId(searchJson: String): String? {
-        return videoIdRegex.find(searchJson)?.groupValues?.get(1)
+        return extractVideoIds(searchJson, 1).firstOrNull()
     }
 
     fun extractLyricsBrowseId(nextJson: String): String? {

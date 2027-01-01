@@ -105,7 +105,7 @@ class DualLyricsTileService : TileService() {
             tile.subtitle = when {
                 !running -> "Başlat"
                 docked -> "Gizli • Göster"
-                locked -> "Sabit • Kilidi Aç"
+                locked -> "Sabit • Düzenle"
                 else -> "Düzenle • Kapat"
             }
         }

@@ -4,15 +4,24 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 import kotlin.math.abs
 
 class LyricsRepository(private val context: Context) {
@@ -46,8 +55,9 @@ class LyricsRepository(private val context: Context) {
         onTranslationReady: (List<LyricLine>) -> Unit,
         onNotFound: () -> Unit = {}
     ) = withContext(Dispatchers.IO) {
-        val cleanedPair = TrackMetadataCleaner.extractArtistTitle(track.title, track.artist)
-        val cleanTrack = track.copy(artist = cleanedPair.first, title = cleanedPair.second)
+        val candidates = TrackMetadataCleaner.extractSearchCandidates(track.title, track.artist)
+        val primaryCandidate = candidates.first()
+        val cleanTrack = track.copy(artist = primaryCandidate.first, title = primaryCandidate.second)
 
         // 1. Offline SQLite cache (0ms)
         val cached = try {
@@ -71,33 +81,37 @@ class LyricsRepository(private val context: Context) {
             return@withContext
         }
 
-        // 2. Tier 1: LRCLIB synced multi-variant waterfall (also retains best plain backup)
-        val lrclibResult = fetchFromLrclib(cleanTrack)
-        var resolvedLines: List<LyricLine>? = null
-        val lrclibSynced = lrclibResult.syncedLrc
-        if (!lrclibSynced.isNullOrBlank()) {
-            val parsed = LrcParser.parse(lrclibSynced)
-            if (parsed.any { it.original.isNotBlank() }) {
-                resolvedLines = parsed
-            }
-        }
+        // 2. Run Tier 1 (LRCLIB multi-candidate waterfall) & Tier 2 (YTM InnerTube) in parallel
+        val fetchOutcome = coroutineScope {
+            val lrcDeferred = async { fetchFromLrclib(candidates, cleanTrack.durationMs) }
+            val ytmDeferred = async { ytmClient.fetchLyrics(track) }
 
-        // 3. Tier 2: YouTube Music InnerTube (exact timedLyricsData or static plain lyrics)
-        var ytmPlainFallback: String? = null
-        if (resolvedLines == null) {
-            val ytmResult = ytmClient.fetchLyrics(cleanTrack)
-            val ytmSynced = ytmResult?.syncedLines
-            val ytmPlain = ytmResult?.plainText
+            val lrc = lrcDeferred.await()
+            val lrcPlain = lrc.plainLyrics?.takeIf { it.isNotBlank() }
+
+            val lrcSynced = lrc.syncedLrc
+            if (!lrcSynced.isNullOrBlank()) {
+                val parsed = LrcParser.parse(lrcSynced)
+                if (parsed.any { it.original.isNotBlank() }) {
+                    ytmDeferred.cancel()
+                    return@coroutineScope FetchOutcome(parsed, lrcPlain, null)
+                }
+            }
+
+            val ytm = ytmDeferred.await()
+            val ytmSynced = ytm?.syncedLines
             if (ytmSynced != null && ytmSynced.any { it.original.isNotBlank() }) {
-                resolvedLines = ytmSynced
-            } else if (!ytmPlain.isNullOrBlank()) {
-                ytmPlainFallback = ytmPlain
+                return@coroutineScope FetchOutcome(ytmSynced, lrcPlain, null)
             }
+
+            val ytmPlain = ytm?.plainText?.takeIf { it.isNotBlank() }
+            FetchOutcome(null, lrcPlain, ytmPlain)
         }
 
-        // 4. Tier 3: Graceful plain-lyrics paced fallback (prefer YTM plain, else LRCLIB plain)
+        // 3. Tier 3: Graceful plain-lyrics paced fallback (prefer YTM plain, else LRCLIB plain)
+        var resolvedLines: List<LyricLine>? = fetchOutcome.syncedLines
         if (resolvedLines == null) {
-            val plainFallback = ytmPlainFallback ?: lrclibResult.plainLyrics?.takeIf { it.isNotBlank() }
+            val plainFallback = fetchOutcome.ytmPlain ?: fetchOutcome.lrcPlain
             if (!plainFallback.isNullOrBlank()) {
                 val paced = PlainLyricsPacer.pacePlainLyrics(plainFallback, cleanTrack.durationMs)
                 if (paced.any { it.original.isNotBlank() }) {
@@ -135,13 +149,19 @@ class LyricsRepository(private val context: Context) {
         val plainLyrics: String?
     )
 
-    private fun fetchFromLrclib(track: TrackInfo): LrclibResult {
-        val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
-        val cleanArtist = track.artist.trim()
-        val cleanTitle = track.title.trim()
-        val primaryArtist = TrackMetadataCleaner.primaryArtist(cleanArtist)
-        val strippedTitle = TrackMetadataCleaner.stripFeaturingAndEditions(cleanTitle)
-        val hasVariant = primaryArtist != cleanArtist || strippedTitle != cleanTitle
+    private data class FetchOutcome(
+        val syncedLines: List<LyricLine>?,
+        val lrcPlain: String?,
+        val ytmPlain: String?
+    )
+
+    private suspend fun fetchFromLrclib(
+        candidates: List<Pair<String, String>>,
+        durationMs: Long
+    ): LrclibResult {
+        val durSec = (durationMs / 1000L).coerceAtLeast(0L)
+        val seenGetKeys = HashSet<String>(8)
+        val seenSearchUrls = HashSet<String>(12)
 
         var backupPlain: String? = null
         var backupPlainDiff = Long.MAX_VALUE
@@ -154,90 +174,97 @@ class LyricsRepository(private val context: Context) {
             }
         }
 
-        fun recordPlainFromResult(result: LrclibResult, diffHint: Long = Long.MAX_VALUE / 2) {
-            if (!result.plainLyrics.isNullOrBlank()) {
-                recordPlain(result.plainLyrics, diffHint)
-            }
-        }
+        // Pass 1: exact /api/get checks across candidates (fast path, ~200ms on hit)
+        for ((idx, candidate) in candidates.take(4).withIndex()) {
+            val candArtist = candidate.first.trim()
+            val candTitle = candidate.second.trim()
+            if (candArtist.isEmpty() || candTitle.isEmpty()) continue
 
-        // Step 1: /api/get with cleaned artist + cleaned title
-        if (cleanArtist.isNotEmpty() && cleanTitle.isNotEmpty()) {
-            val get1 = fetchLrclibGet(cleanArtist, cleanTitle, durSec)
-            if (!get1.syncedLrc.isNullOrBlank()) {
-                return LrclibResult(get1.syncedLrc, backupPlain)
-            }
-            recordPlainFromResult(get1, 0L)
-        }
-
-        // Step 2: /api/get with primaryArtist + strippedTitle (when different)
-        if (hasVariant && primaryArtist.isNotEmpty() && strippedTitle.isNotEmpty()) {
-            val get2 = fetchLrclibGet(primaryArtist, strippedTitle, durSec)
-            if (!get2.syncedLrc.isNullOrBlank()) {
-                return LrclibResult(get2.syncedLrc, backupPlain)
-            }
-            recordPlainFromResult(get2, 1L)
-        }
-
-        // Step 3: /api/search?track_name=...&artist_name=... (cleaned, then primary+stripped)
-        if (cleanArtist.isNotEmpty() && cleanTitle.isNotEmpty()) {
-            val artistEnc = URLEncoder.encode(cleanArtist, "UTF-8")
-            val titleEnc = URLEncoder.encode(cleanTitle, "UTF-8")
-            val body = executeGet("https://lrclib.net/api/search?track_name=$titleEnc&artist_name=$artistEnc")
-            if (body != null) {
-                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
-                if (!cand.syncedLrc.isNullOrBlank()) {
-                    return LrclibResult(cand.syncedLrc, backupPlain)
+            val exactKey = "${candArtist.lowercase(Locale.ROOT)}|${candTitle.lowercase(Locale.ROOT)}"
+            if (seenGetKeys.add(exactKey)) {
+                val get1 = fetchLrclibGet(candArtist, candTitle, durSec)
+                if (!get1.syncedLrc.isNullOrBlank()) {
+                    return LrclibResult(get1.syncedLrc, backupPlain)
                 }
-                recordPlainFromResult(cand, 2L)
+                recordPlain(get1.plainLyrics, idx.toLong())
+            }
+
+            val primaryArtist = TrackMetadataCleaner.primaryArtist(candArtist)
+            val strippedTitle = TrackMetadataCleaner.stripFeaturingAndEditions(candTitle)
+            if (primaryArtist.isNotEmpty() && strippedTitle.isNotEmpty()) {
+                val variantKey = "${primaryArtist.lowercase(Locale.ROOT)}|${strippedTitle.lowercase(Locale.ROOT)}"
+                if (seenGetKeys.add(variantKey)) {
+                    val get2 = fetchLrclibGet(primaryArtist, strippedTitle, durSec)
+                    if (!get2.syncedLrc.isNullOrBlank()) {
+                        return LrclibResult(get2.syncedLrc, backupPlain)
+                    }
+                    recordPlain(get2.plainLyrics, 10L + idx.toLong())
+                }
             }
         }
 
-        if (hasVariant && primaryArtist.isNotEmpty() && strippedTitle.isNotEmpty()) {
-            val artistEnc = URLEncoder.encode(primaryArtist, "UTF-8")
-            val titleEnc = URLEncoder.encode(strippedTitle, "UTF-8")
-            val body = executeGet("https://lrclib.net/api/search?track_name=$titleEnc&artist_name=$artistEnc")
-            if (body != null) {
-                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
-                if (!cand.syncedLrc.isNullOrBlank()) {
-                    return LrclibResult(cand.syncedLrc, backupPlain)
-                }
-                recordPlainFromResult(cand, 3L)
-            }
-        }
+        // Pass 2: /api/search fallbacks across candidates
+        for ((idx, candidate) in candidates.take(3).withIndex()) {
+            val candArtist = candidate.first.trim()
+            val candTitle = candidate.second.trim()
+            val primaryArtist = TrackMetadataCleaner.primaryArtist(candArtist)
+            val strippedTitle = TrackMetadataCleaner.stripFeaturingAndEditions(candTitle)
+            val queryArtist = primaryArtist.ifEmpty { candArtist }
+            val queryTitle = strippedTitle.ifEmpty { candTitle }
+            val baseRank = 20L + idx * 10L
 
-        // Step 4: /api/search?q=<primaryArtist> <strippedTitle>
-        val queryArtist = primaryArtist.ifEmpty { cleanArtist }
-        val queryTitle = strippedTitle.ifEmpty { cleanTitle }
-        val freeQueryText = "$queryArtist $queryTitle".trim()
-        if (freeQueryText.isNotEmpty()) {
-            val freeQueryEnc = URLEncoder.encode(freeQueryText, "UTF-8")
-            val body = executeGet("https://lrclib.net/api/search?q=$freeQueryEnc")
-            if (body != null) {
-                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
-                if (!cand.syncedLrc.isNullOrBlank()) {
-                    return LrclibResult(cand.syncedLrc, backupPlain)
+            if (candArtist.isNotEmpty() && candTitle.isNotEmpty()) {
+                val artistEnc = URLEncoder.encode(candArtist, "UTF-8")
+                val titleEnc = URLEncoder.encode(candTitle, "UTF-8")
+                val url = "https://lrclib.net/api/search?track_name=$titleEnc&artist_name=$artistEnc"
+                if (seenSearchUrls.add(url)) {
+                    val body = executeGet(url)
+                    if (body != null) {
+                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                        if (!cand.syncedLrc.isNullOrBlank()) {
+                            return LrclibResult(cand.syncedLrc, backupPlain)
+                        }
+                        recordPlain(cand.plainLyrics, baseRank)
+                    }
                 }
-                recordPlainFromResult(cand, 4L)
             }
-        }
 
-        // Step 5: /api/search?q=<strippedTitle> filtered by artistMatches(primaryArtist, candArtist)
-        if (queryTitle.isNotEmpty() && primaryArtist.isNotEmpty()) {
-            val titleQueryEnc = URLEncoder.encode(queryTitle, "UTF-8")
-            val body = executeGet("https://lrclib.net/api/search?q=$titleQueryEnc")
-            if (body != null) {
-                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = primaryArtist)
-                if (!cand.syncedLrc.isNullOrBlank()) {
-                    return LrclibResult(cand.syncedLrc, backupPlain)
+            val freeQueryText = "$queryArtist $queryTitle".trim()
+            if (freeQueryText.isNotEmpty()) {
+                val freeQueryEnc = URLEncoder.encode(freeQueryText, "UTF-8")
+                val url = "https://lrclib.net/api/search?q=$freeQueryEnc"
+                if (seenSearchUrls.add(url)) {
+                    val body = executeGet(url)
+                    if (body != null) {
+                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                        if (!cand.syncedLrc.isNullOrBlank()) {
+                            return LrclibResult(cand.syncedLrc, backupPlain)
+                        }
+                        recordPlain(cand.plainLyrics, baseRank + 1L)
+                    }
                 }
-                recordPlainFromResult(cand, 5L)
+            }
+
+            if (queryTitle.isNotEmpty() && primaryArtist.isNotEmpty()) {
+                val titleQueryEnc = URLEncoder.encode(queryTitle, "UTF-8")
+                val url = "https://lrclib.net/api/search?q=$titleQueryEnc"
+                if (seenSearchUrls.add(url)) {
+                    val body = executeGet(url)
+                    if (body != null) {
+                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = primaryArtist)
+                        if (!cand.syncedLrc.isNullOrBlank()) {
+                            return LrclibResult(cand.syncedLrc, backupPlain)
+                        }
+                        recordPlain(cand.plainLyrics, baseRank + 2L)
+                    }
+                }
             }
         }
 
         return LrclibResult(syncedLrc = null, plainLyrics = backupPlain)
     }
 
-    private fun fetchLrclibGet(artist: String, title: String, durSec: Long): LrclibResult {
+    private suspend fun fetchLrclibGet(artist: String, title: String, durSec: Long): LrclibResult {
         val artistEnc = URLEncoder.encode(artist, "UTF-8")
         val titleEnc = URLEncoder.encode(title, "UTF-8")
         val getUrl = if (durSec > 0L) {
@@ -329,21 +356,47 @@ class LyricsRepository(private val context: Context) {
         }
     }
 
-    private fun executeGet(url: String): String? {
-        return try {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", "DualLyricsOverlay/1.0 (Android)")
-                .build()
-            http.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) resp.body?.string() else null
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "HTTP GET failed: $url", e)
-            null
+    private suspend fun executeGet(url: String): String? = suspendCancellableCoroutine { cont ->
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "DualLyricsOverlay/1.0 (Android)")
+            .build()
+        val call = http.newCall(req)
+        cont.invokeOnCancellation {
+            call.cancel()
         }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    if (!call.isCanceled()) {
+                        Log.w(TAG, "HTTP GET failed: $url", e)
+                    }
+                    cont.resume(null)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val body = response.use { resp ->
+                        if (resp.isSuccessful) resp.body?.string() else null
+                    }
+                    if (cont.isActive) {
+                        cont.resume(body)
+                    }
+                } catch (e: CancellationException) {
+                    if (cont.isActive) {
+                        cont.cancel(e)
+                    }
+                } catch (e: Exception) {
+                    if (cont.isActive) {
+                        if (!call.isCanceled()) {
+                            Log.w(TAG, "HTTP GET response read failed: $url", e)
+                        }
+                        cont.resume(null)
+                    }
+                }
+            }
+        })
     }
 
     private fun translateAndCache(

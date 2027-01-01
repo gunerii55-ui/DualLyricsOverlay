@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -89,6 +90,7 @@ class MainActivity : AppCompatActivity() {
         private const val SYNC_STEP_MS = 250L
         private const val SYNC_MIN_MS = -2000L
         private const val SYNC_MAX_MS = 2000L
+        private const val UPDATE_CHECK_INTERVAL_MS = 5 * 60_000L
     }
 
     private var density = 1f
@@ -100,6 +102,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingInstallUpdate: UpdateInfo? = null
     private var downloadJob: Job? = null
     private var updateCheckJob: Job? = null
+    private var lastUpdateCheckElapsedMs = 0L
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var homeScreen: ScrollView
@@ -219,6 +222,13 @@ class MainActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(this, "Kurulum izni verilmedi", Toast.LENGTH_SHORT).show()
             }
+        }
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!isDownloadingUpdate &&
+            (lastUpdateCheckElapsedMs == 0L || nowElapsed - lastUpdateCheckElapsedMs >= UPDATE_CHECK_INTERVAL_MS)
+        ) {
+            checkForUpdate(silent = true)
         }
     }
 
@@ -487,7 +497,7 @@ class MainActivity : AppCompatActivity() {
 
         // 1-line running tip
         runningTip = TextView(this).apply {
-            text = "Sürükle · Kenardan boyutlandır · Sağa at gizle · Alta ✕ kapat"
+            text = "Köşeden her yöne boyutlandır · Sağa at gizle · Alta ✕ kapat"
             setTextColor(COLOR_TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             gravity = Gravity.CENTER
@@ -1031,7 +1041,7 @@ class MainActivity : AppCompatActivity() {
         val (dotColor, label, primaryText) = when {
             !running -> Triple(COLOR_TEXT_MUTED, "Hazır", "Altyazıyı Başlat")
             docked -> Triple(COLOR_GOLD, "Kenarda Gizli", "Ortaya Çek")
-            locked -> Triple(COLOR_GREEN, "Aktif · Sabit", "Kilidi Aç")
+            locked -> Triple(COLOR_GREEN, "Aktif · Sabit", "Düzenle")
             else -> Triple(COLOR_AMBER, "Aktif · Düzenleme", "Sabitle")
         }
 
@@ -1111,6 +1121,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkForUpdate(silent: Boolean) {
         if (isDownloadingUpdate) return
+        lastUpdateCheckElapsedMs = SystemClock.elapsedRealtime()
         updateCheckJob?.cancel()
         if (!silent) {
             settingsUpdateStatus.text = "Kontrol ediliyor…"

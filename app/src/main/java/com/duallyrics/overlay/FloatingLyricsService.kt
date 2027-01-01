@@ -15,6 +15,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
@@ -62,25 +63,31 @@ class FloatingLyricsService : Service() {
         const val ACTION_STOP = "com.duallyrics.overlay.STOP"
 
         private const val KEY_OVERLAY_WIDTH = "overlay_width_px"
+        private const val KEY_OVERLAY_HEIGHT = "overlay_height_px"
         private const val KEY_OVERLAY_DOCKED_SIDE = "overlay_docked_side"
         private const val KEY_OVERLAY_DOCKED_Y = "overlay_docked_y"
 
         private const val CHANNEL_ID = "duallyrics_overlay_channel"
         private const val NOTIF_ID = 1001
         private const val TRACK_FETCH_DEBOUNCE_MS = 150L
+        private const val NOT_FOUND_PINNED_VISIBLE_MS = 3500L
         private const val DEFAULT_OFFSET_Y_DP = 140f
-        private const val EDGE_HIT_ZONE_DP = 32f
+        private const val DEFAULT_WIDTH_FRACTION = 0.82f
+        private const val CORNER_HIT_ZONE_DP = 34f
+        private const val EDGE_HIT_ZONE_DP = 26f
         private const val CENTER_SNAP_THRESHOLD_DP = 14f
         private const val DISMISS_MAGNET_RADIUS_DP = 76f
         private const val DOCK_TAB_WIDTH_DP = 24f
         private const val DOCK_TAB_HEIGHT_DP = 58f
         private const val INWARD_SWIPE_UNDOCK_DP = 24f
+        private const val FRAME_STROKE_HEX = "#40FFFFFF"
+        private const val FRAME_ACCENT_HEX = "#FFE082"
 
         private const val SAMPLE_EN = "I can't feel my face when I'm with you"
         private const val SAMPLE_TR = "Seninleyken kendimden geçiyorum"
     }
 
-    private enum class TouchMode { NONE, DRAG, RESIZE_LEFT, RESIZE_RIGHT, PINCH }
+    private enum class TouchMode { NONE, DRAG, RESIZE, PINCH }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var prefs: SharedPreferences
@@ -92,13 +99,9 @@ class FloatingLyricsService : Service() {
     private lateinit var lyricsColumn: LinearLayout
     private lateinit var tvOriginal: HaloTextView
     private lateinit var tvTurkish: HaloTextView
-    private lateinit var leftGrabPill: View
-    private lateinit var rightGrabPill: View
-    private lateinit var lockButton: FrameLayout
-    private lateinit var lockIconView: ImageView
-    private lateinit var overlayBorderDrawable: GradientDrawable
-    private lateinit var leftPillDrawable: GradientDrawable
-    private lateinit var rightPillDrawable: GradientDrawable
+    private lateinit var pinButton: FrameLayout
+    private lateinit var pinIconView: ImageView
+    private lateinit var editFrameDrawable: Drawable
     private lateinit var layoutParams: WindowManager.LayoutParams
 
     private lateinit var dockTabView: FrameLayout
@@ -117,7 +120,9 @@ class FloatingLyricsService : Service() {
     private var lastFetchDurationMs: Long = 0L
     private var lastFetchMediaId: String? = null
     private var currentLines: List<LyricLine> = emptyList()
+    private var isFetchingLyrics = false
     private var trackLyricsNotFound = false
+    private var trackNotFoundAtElapsedMs: Long? = null
     private var retriedWithEnrichedMetadata = false
     private var pendingFetchJob: Job? = null
     private var fetchJob: Job? = null
@@ -125,16 +130,22 @@ class FloatingLyricsService : Service() {
     private var isLocked = false
     private var isDocked = false
     private var dockSide: DockSide = DockSide.NONE
+    private var activeResizeHandle: ResizeHandle = ResizeHandle.NONE
     private var savedBeforeDockX = 0
     private var savedBeforeDockY = 0
+    private var overlayHeightPx = 0
     private var scaleFactor = 1.0f
 
     private var lastDisplayKey: String? = null
+    private var lastAlphaMult = 1.0f
     private var pausedSinceElapsedMs: Long? = null
     private var overlayHiddenForPause = false
 
     private val density: Float
         get() = resources.displayMetrics.density
+
+    private val cornerHitZonePx: Int
+        get() = (CORNER_HIT_ZONE_DP * density).toInt()
 
     private val edgeHitZonePx: Int
         get() = (EDGE_HIT_ZONE_DP * density).toInt()
@@ -165,15 +176,20 @@ class FloatingLyricsService : Service() {
         isLocked = prefs.getBoolean(KEY_OVERLAY_LOCKED, false)
         scaleFactor = prefs.getFloat(KEY_OVERLAY_SCALE, 1.0f)
             .coerceIn(OverlayGeometry.MIN_SCALE_FACTOR, OverlayGeometry.MAX_SCALE_FACTOR)
+
+        val minW = (screenW * OverlayGeometry.MIN_WIDTH_FRACTION).roundToInt().coerceAtLeast(1)
+        val maxW = (screenW * OverlayGeometry.MAX_WIDTH_FRACTION).roundToInt().coerceAtLeast(minW)
         val savedWidth = prefs.getInt(KEY_OVERLAY_WIDTH, 0)
-        val defaultWidth = OverlayGeometry.widthPxForScale(scaleFactor, screenW)
         val initialWidth = if (savedWidth > 0) {
-            val minW = (screenW * OverlayGeometry.MIN_WIDTH_FRACTION).roundToInt().coerceAtLeast(1)
-            val maxW = (screenW * OverlayGeometry.MAX_WIDTH_FRACTION).roundToInt().coerceAtLeast(minW)
             savedWidth.coerceIn(minW, maxW)
         } else {
-            defaultWidth
+            (screenW * DEFAULT_WIDTH_FRACTION).roundToInt().coerceIn(minW, maxW)
         }
+
+        val minH = (OverlayGeometry.MIN_HEIGHT_DP * density).roundToInt().coerceAtLeast(1)
+        val maxH = (OverlayGeometry.MAX_HEIGHT_DP * density).roundToInt().coerceAtLeast(minH)
+        val savedHeight = prefs.getInt(KEY_OVERLAY_HEIGHT, 0)
+        overlayHeightPx = if (savedHeight > 0) savedHeight.coerceIn(minH, maxH) else minH
 
         val savedDockStr = prefs.getString(KEY_OVERLAY_DOCKED_SIDE, DockSide.NONE.name)
         val restoredDock = DockSide.values().firstOrNull { it.name == savedDockStr } ?: DockSide.NONE
@@ -226,38 +242,43 @@ class FloatingLyricsService : Service() {
         return START_STICKY
     }
 
+    private fun buildEditFrameDrawable(handle: ResizeHandle): Drawable {
+        return OverlayIcons.cornerHandlesDrawable(
+            density = density,
+            strokeColor = Color.parseColor(FRAME_STROKE_HEX),
+            activeHandle = handle,
+            accentColor = Color.parseColor(FRAME_ACCENT_HEX)
+        )
+    }
+
+    private fun setActiveResizeHandle(handle: ResizeHandle) {
+        if (activeResizeHandle == handle) return
+        activeResizeHandle = handle
+        editFrameDrawable = buildEditFrameDrawable(handle)
+        if (!isLocked) {
+            editFrameDrawable.alpha = 255
+            container.background = editFrameDrawable
+        }
+    }
+
     private fun setupFloatingOverlay(initialWidthPx: Int) {
-        overlayBorderDrawable = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 18f * density
-            setColor(Color.parseColor("#3010101A"))
-            setStroke((1f * density).toInt().coerceAtLeast(1), Color.parseColor("#4DFFFFFF"))
-        }
+        editFrameDrawable = buildEditFrameDrawable(ResizeHandle.NONE)
 
-        leftPillDrawable = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f
-            setColor(Color.parseColor("#88FFFFFF"))
+        container = FrameLayout(this).apply {
+            minimumHeight = overlayHeightPx
         }
-
-        rightPillDrawable = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = 999f
-            setColor(Color.parseColor("#88FFFFFF"))
-        }
-
-        container = FrameLayout(this)
 
         lyricsColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            val padH = (18 * density).toInt()
-            val padTop = (16 * density).toInt()
-            val padBottom = (14 * density).toInt()
+            val padH = (16 * density).toInt()
+            val padTop = (18 * density).toInt()
+            val padBottom = (10 * density).toInt()
             setPadding(padH, padTop, padH, padBottom)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
             )
         }
 
@@ -275,7 +296,7 @@ class FloatingLyricsService : Service() {
 
         tvTurkish = HaloTextView(this).apply {
             gravity = Gravity.CENTER
-            setTextColor(parseColorSafe(currentConfig.translationColorHex, "#FFE082"))
+            setTextColor(parseColorSafe(currentConfig.translationColorHex, FRAME_ACCENT_HEX))
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -290,57 +311,31 @@ class FloatingLyricsService : Service() {
         lyricsColumn.addView(tvOriginal)
         lyricsColumn.addView(tvTurkish)
 
-        val pillW = (3f * density).toInt().coerceAtLeast(2)
-        val pillH = (22f * density).toInt()
-        val pillMargin = (5f * density).toInt()
-
-        leftGrabPill = View(this).apply {
-            background = leftPillDrawable
-            layoutParams = FrameLayout.LayoutParams(
-                pillW,
-                pillH,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            ).apply {
-                leftMargin = pillMargin
-            }
+        // Tiny top-center ✓ pin pill leaves all 4 corners 100% free for diagonal resizing
+        val pinBtnSize = (24f * density).toInt()
+        val pinIconSize = (13f * density).toInt()
+        val pinTopMargin = (2f * density).toInt()
+        pinIconView = ImageView(this).apply {
+            setImageDrawable(OverlayIcons.pinCheckDrawable(density, iconColor = Color.WHITE))
+            layoutParams = FrameLayout.LayoutParams(pinIconSize, pinIconSize, Gravity.CENTER)
         }
-
-        rightGrabPill = View(this).apply {
-            background = rightPillDrawable
-            layoutParams = FrameLayout.LayoutParams(
-                pillW,
-                pillH,
-                Gravity.END or Gravity.CENTER_VERTICAL
-            ).apply {
-                rightMargin = pillMargin
-            }
-        }
-
-        val lockBtnSize = (26f * density).toInt()
-        val lockIconSize = (14f * density).toInt()
-        val lockMargin = (6f * density).toInt()
-        lockIconView = ImageView(this).apply {
-            setImageDrawable(OverlayIcons.padlockDrawable(density, locked = false, iconColor = Color.WHITE))
-            layoutParams = FrameLayout.LayoutParams(lockIconSize, lockIconSize, Gravity.CENTER)
-        }
-        lockButton = FrameLayout(this).apply {
+        pinButton = FrameLayout(this).apply {
             contentDescription = "Sabitle"
             isClickable = true
             isFocusable = false
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#6614141F"))
-                setStroke((1f * density).toInt().coerceAtLeast(1), Color.parseColor("#4DFFFFFF"))
+                setColor(Color.parseColor("#7014141F"))
+                setStroke((1f * density).toInt().coerceAtLeast(1), Color.parseColor("#55FFFFFF"))
             }
             layoutParams = FrameLayout.LayoutParams(
-                lockBtnSize,
-                lockBtnSize,
-                Gravity.TOP or Gravity.END
+                pinBtnSize,
+                pinBtnSize,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = lockMargin
-                rightMargin = lockMargin
+                topMargin = pinTopMargin
             }
-            addView(lockIconView)
+            addView(pinIconView)
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 setLocked(true, animate = true)
@@ -348,9 +343,7 @@ class FloatingLyricsService : Service() {
         }
 
         container.addView(lyricsColumn)
-        container.addView(leftGrabPill)
-        container.addView(rightGrabPill)
-        container.addView(lockButton)
+        container.addView(pinButton)
 
         val defaultY = (DEFAULT_OFFSET_Y_DP * density).toInt()
         val savedX = prefs.getInt(KEY_OVERLAY_X, 0)
@@ -504,20 +497,6 @@ class FloatingLyricsService : Service() {
         dockTabView.systemGestureExclusionRects = rects
     }
 
-    private fun setGrabPillGlow(isLeft: Boolean, active: Boolean) {
-        val drawable = if (isLeft) leftPillDrawable else rightPillDrawable
-        val view = if (isLeft) leftGrabPill else rightGrabPill
-        drawable.setColor(
-            Color.parseColor(if (active) "#FFE082" else "#88FFFFFF")
-        )
-        view.animate().cancel()
-        view.animate()
-            .scaleX(if (active) 1.45f else 1.0f)
-            .scaleY(if (active) 1.2f else 1.0f)
-            .setDuration(100L)
-            .start()
-    }
-
     private fun addScreenMovementToVelocityTracker(event: MotionEvent) {
         val tracker = velocityTracker ?: return
         val copy = MotionEvent.obtain(event)
@@ -545,6 +524,8 @@ class FloatingLyricsService : Service() {
         var startOffsetX = 0
         var startOffsetY = 0
         var startWidthPx = 0
+        var startHeightPx = 0
+        var startScale = 1.0f
         var dragSlopCrossed = false
         var isInDismissZone = false
         var wasSnappedToCenter = false
@@ -554,18 +535,30 @@ class FloatingLyricsService : Service() {
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    if (touchMode == TouchMode.RESIZE_LEFT || touchMode == TouchMode.RESIZE_RIGHT) {
+                    if (touchMode == TouchMode.RESIZE) {
                         return false
                     }
                     val screenW = getScreenWidthPx()
+                    val minW = (screenW * OverlayGeometry.MIN_WIDTH_FRACTION).roundToInt().coerceAtLeast(1)
+                    val maxW = (screenW * OverlayGeometry.MAX_WIDTH_FRACTION).roundToInt().coerceAtLeast(minW)
+                    val minH = (OverlayGeometry.MIN_HEIGHT_DP * density).roundToInt().coerceAtLeast(1)
+                    val maxH = (OverlayGeometry.MAX_HEIGHT_DP * density).roundToInt().coerceAtLeast(minH)
+
+                    val prevScale = scaleFactor.coerceAtLeast(0.01f)
                     val prevCompact = scaleFactor < OverlayGeometry.COMPACT_SCALE_THRESHOLD
-                    scaleFactor = (scaleFactor * detector.scaleFactor)
+                    val newScale = (scaleFactor * detector.scaleFactor)
                         .coerceIn(OverlayGeometry.MIN_SCALE_FACTOR, OverlayGeometry.MAX_SCALE_FACTOR)
+                    val ratio = newScale / prevScale
+                    scaleFactor = newScale
+
                     val nowCompact = scaleFactor < OverlayGeometry.COMPACT_SCALE_THRESHOLD
                     if (nowCompact != prevCompact) {
                         container.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     }
-                    layoutParams.width = OverlayGeometry.widthPxForScale(scaleFactor, screenW)
+
+                    layoutParams.width = (layoutParams.width * ratio).roundToInt().coerceIn(minW, maxW)
+                    overlayHeightPx = (overlayHeightPx * ratio).roundToInt().coerceIn(minH, maxH)
+                    container.minimumHeight = overlayHeightPx
                     clampOverlayPosition(allowEdgeDrag = false)
                     applyScaleTypography()
                     safeUpdateContainerLayout()
@@ -577,6 +570,9 @@ class FloatingLyricsService : Service() {
                     prefs.edit()
                         .putFloat(KEY_OVERLAY_SCALE, scaleFactor)
                         .putInt(KEY_OVERLAY_WIDTH, layoutParams.width)
+                        .putInt(KEY_OVERLAY_HEIGHT, overlayHeightPx)
+                        .putInt(KEY_OVERLAY_X, layoutParams.x)
+                        .putInt(KEY_OVERLAY_Y, layoutParams.y)
                         .apply()
                 }
             }
@@ -597,29 +593,38 @@ class FloatingLyricsService : Service() {
                     downRawY = event.rawY
                     startOffsetX = layoutParams.x
                     startOffsetY = layoutParams.y
-                    startWidthPx = layoutParams.width
+                    startWidthPx = container.width.takeIf { it > 0 } ?: layoutParams.width
+                    startHeightPx = container.height.takeIf { it > 0 } ?: overlayHeightPx
+                    startScale = scaleFactor
                     dragSlopCrossed = false
                     isInDismissZone = false
                     wasSnappedToCenter = (layoutParams.x == 0)
                     wasCompactAtLastTick = (scaleFactor < OverlayGeometry.COMPACT_SCALE_THRESHOLD)
 
-                    touchMode = when {
-                        event.x <= edgeHitZonePx -> {
-                            setGrabPillGlow(isLeft = true, active = true)
-                            TouchMode.RESIZE_LEFT
-                        }
-                        event.x >= container.width - edgeHitZonePx -> {
-                            setGrabPillGlow(isLeft = false, active = true)
-                            TouchMode.RESIZE_RIGHT
-                        }
-                        else -> TouchMode.DRAG
+                    val minDim = minOf(container.width, container.height).coerceAtLeast(1)
+                    val effectiveCorner = minOf(cornerHitZonePx, (minDim * 0.36f).toInt())
+                    val effectiveEdge = minOf(edgeHitZonePx, (minDim * 0.24f).toInt())
+                    val handle = OverlayGeometry.hitTestResizeHandle(
+                        localX = event.x,
+                        localY = event.y,
+                        viewWidth = container.width,
+                        viewHeight = container.height,
+                        cornerZonePx = effectiveCorner,
+                        edgeZonePx = effectiveEdge
+                    )
+
+                    touchMode = if (handle != ResizeHandle.NONE) {
+                        setActiveResizeHandle(handle)
+                        TouchMode.RESIZE
+                    } else {
+                        setActiveResizeHandle(ResizeHandle.NONE)
+                        TouchMode.DRAG
                     }
                     true
                 }
 
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    if (touchMode == TouchMode.RESIZE_LEFT) setGrabPillGlow(isLeft = true, active = false)
-                    if (touchMode == TouchMode.RESIZE_RIGHT) setGrabPillGlow(isLeft = false, active = false)
+                    setActiveResizeHandle(ResizeHandle.NONE)
                     if (dragSlopCrossed) {
                         dismissTarget.hide()
                         isInDismissZone = false
@@ -639,18 +644,33 @@ class FloatingLyricsService : Service() {
                     val deltaY = event.rawY - downRawY
 
                     when (touchMode) {
-                        TouchMode.RESIZE_LEFT, TouchMode.RESIZE_RIGHT -> {
-                            val screenW = getScreenWidthPx()
-                            val res = OverlayGeometry.computeEdgeResize(
-                                isLeftEdge = (touchMode == TouchMode.RESIZE_LEFT),
+                        TouchMode.RESIZE -> {
+                            val res = OverlayGeometry.computeFreeResize(
+                                handle = activeResizeHandle,
                                 startWidthPx = startWidthPx,
+                                startHeightPx = startHeightPx,
                                 startOffsetXPx = startOffsetX,
+                                startOffsetYPx = startOffsetY,
+                                startScale = startScale,
                                 deltaX = deltaX,
-                                screenWidthPx = screenW
+                                deltaY = deltaY,
+                                screenWidthPx = getScreenWidthPx(),
+                                screenHeightPx = getScreenHeightPx(),
+                                density = density
                             )
+                            val adjustsVertical = activeResizeHandle == ResizeHandle.TOP ||
+                                activeResizeHandle == ResizeHandle.BOTTOM ||
+                                activeResizeHandle == ResizeHandle.TOP_LEFT ||
+                                activeResizeHandle == ResizeHandle.TOP_RIGHT ||
+                                activeResizeHandle == ResizeHandle.BOTTOM_LEFT ||
+                                activeResizeHandle == ResizeHandle.BOTTOM_RIGHT
                             layoutParams.width = res.widthPx
-                            val maxOffset = ((screenW - res.widthPx) / 2).coerceAtLeast(0)
-                            layoutParams.x = res.offsetXPx.coerceIn(-maxOffset, maxOffset)
+                            if (adjustsVertical) {
+                                overlayHeightPx = res.heightPx
+                                container.minimumHeight = res.heightPx
+                                layoutParams.y = res.offsetYPx
+                            }
+                            layoutParams.x = res.offsetXPx
                             scaleFactor = res.scaleFactor
 
                             val nowCompact = scaleFactor < OverlayGeometry.COMPACT_SCALE_THRESHOLD
@@ -719,8 +739,7 @@ class FloatingLyricsService : Service() {
 
                 MotionEvent.ACTION_UP -> {
                     val activeMode = touchMode
-                    if (activeMode == TouchMode.RESIZE_LEFT) setGrabPillGlow(isLeft = true, active = false)
-                    if (activeMode == TouchMode.RESIZE_RIGHT) setGrabPillGlow(isLeft = false, active = false)
+                    setActiveResizeHandle(ResizeHandle.NONE)
 
                     if (activeMode == TouchMode.DRAG) {
                         addScreenMovementToVelocityTracker(event)
@@ -743,7 +762,7 @@ class FloatingLyricsService : Service() {
                         if (dragSlopCrossed) {
                             val side = OverlayGeometry.detectEdgeDock(event.rawX, vx, getScreenWidthPx())
                             if (side != DockSide.NONE) {
-                                val maxSafeX = (getScreenWidthPx() * 0.25f).toInt()
+                                val maxSafeX = ((getScreenWidthPx() - layoutParams.width) / 2).coerceAtLeast(0)
                                 savedBeforeDockX = startOffsetX.coerceIn(-maxSafeX, maxSafeX)
                                 savedBeforeDockY = startOffsetY.coerceIn(
                                     (16 * density).toInt(),
@@ -754,9 +773,12 @@ class FloatingLyricsService : Service() {
                                     .putInt(KEY_OVERLAY_Y, savedBeforeDockY)
                                     .putFloat(KEY_OVERLAY_SCALE, scaleFactor)
                                     .putInt(KEY_OVERLAY_WIDTH, layoutParams.width)
+                                    .putInt(KEY_OVERLAY_HEIGHT, overlayHeightPx)
                                     .apply()
                                 dockToEdge(side, animateFromCurrent = true)
                             } else {
+                                clampOverlayPosition(allowEdgeDrag = false)
+                                safeUpdateContainerLayout()
                                 savedBeforeDockX = layoutParams.x
                                 savedBeforeDockY = layoutParams.y
                                 prefs.edit()
@@ -764,14 +786,18 @@ class FloatingLyricsService : Service() {
                                     .putInt(KEY_OVERLAY_Y, layoutParams.y)
                                     .putFloat(KEY_OVERLAY_SCALE, scaleFactor)
                                     .putInt(KEY_OVERLAY_WIDTH, layoutParams.width)
+                                    .putInt(KEY_OVERLAY_HEIGHT, overlayHeightPx)
                                     .apply()
                             }
                         }
-                    } else if (activeMode == TouchMode.RESIZE_LEFT || activeMode == TouchMode.RESIZE_RIGHT) {
+                    } else if (activeMode == TouchMode.RESIZE) {
                         savedBeforeDockX = layoutParams.x
+                        savedBeforeDockY = layoutParams.y
                         prefs.edit()
                             .putInt(KEY_OVERLAY_X, layoutParams.x)
+                            .putInt(KEY_OVERLAY_Y, layoutParams.y)
                             .putInt(KEY_OVERLAY_WIDTH, layoutParams.width)
+                            .putInt(KEY_OVERLAY_HEIGHT, overlayHeightPx)
                             .putFloat(KEY_OVERLAY_SCALE, scaleFactor)
                             .apply()
                     }
@@ -784,8 +810,7 @@ class FloatingLyricsService : Service() {
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    if (touchMode == TouchMode.RESIZE_LEFT) setGrabPillGlow(isLeft = true, active = false)
-                    if (touchMode == TouchMode.RESIZE_RIGHT) setGrabPillGlow(isLeft = false, active = false)
+                    setActiveResizeHandle(ResizeHandle.NONE)
                     dismissTarget.hide()
                     restoreDraggedContainerVisuals()
                     recycleVelocityTracker()
@@ -937,8 +962,12 @@ class FloatingLyricsService : Service() {
     private fun clampOverlayPosition(allowEdgeDrag: Boolean) {
         val screenW = getScreenWidthPx()
         val screenH = getScreenHeightPx()
-        val maxOffsetX = (screenW * if (allowEdgeDrag) 0.45f else 0.25f).toInt()
-        val minOffsetY = ((if (allowEdgeDrag) 8f else 16f) * density).toInt()
+        val maxOffsetX = if (allowEdgeDrag) {
+            (screenW * 0.45f).toInt()
+        } else {
+            ((screenW - layoutParams.width) / 2).coerceAtLeast(0)
+        }
+        val minOffsetY = ((if (allowEdgeDrag) 8f else 12f) * density).toInt()
         val maxOffsetY = (screenH * 0.85f).toInt()
         layoutParams.x = layoutParams.x.coerceIn(-maxOffsetX, maxOffsetX)
         layoutParams.y = layoutParams.y.coerceIn(minOffsetY, maxOffsetY)
@@ -957,6 +986,9 @@ class FloatingLyricsService : Service() {
 
     private fun dockToEdge(side: DockSide, animateFromCurrent: Boolean) {
         if (side == DockSide.NONE) return
+        dismissTarget.hide()
+        recycleVelocityTracker()
+        activeResizeHandle = ResizeHandle.NONE
         val wasDocked = isDocked
         isDocked = true
         dockSide = side
@@ -964,7 +996,6 @@ class FloatingLyricsService : Service() {
         prefs.edit().putString(KEY_OVERLAY_DOCKED_SIDE, side.name).apply()
 
         if (!wasDocked && animateFromCurrent) {
-            // Compute matching vertical anchor on screen from current bottom-relative layoutParams.y
             val estimatedScreenY = getScreenHeightPx() - layoutParams.y - container.height.coerceAtLeast(dockTabHeightPx)
             dockParams.y = clampDockY(estimatedScreenY, allowBottomDismiss = false)
             prefs.edit().putInt(KEY_OVERLAY_DOCKED_Y, dockParams.y).apply()
@@ -1112,12 +1143,15 @@ class FloatingLyricsService : Service() {
     private fun applyScaleTypography() {
         tvOriginal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f * scaleFactor)
         tvTurkish.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f * scaleFactor)
+        val lines = if (scaleFactor >= 1.25f) 3 else 2
+        tvOriginal.maxLines = lines
+        tvTurkish.maxLines = lines
     }
 
     private fun applyConfigToViews(config: OverlayConfig) {
-        tvTurkish.setTextColor(parseColorSafe(config.translationColorHex, "#FFE082"))
-        tvOriginal.alpha = config.textOpacity
-        tvTurkish.alpha = config.textOpacity
+        tvTurkish.setTextColor(parseColorSafe(config.translationColorHex, FRAME_ACCENT_HEX))
+        tvOriginal.alpha = config.textOpacity * lastAlphaMult
+        tvTurkish.alpha = config.textOpacity * lastAlphaMult
         tvOriginal.applyHaloStrength(config.haloStrength)
         tvTurkish.applyHaloStrength(config.haloStrength)
     }
@@ -1128,14 +1162,29 @@ class FloatingLyricsService : Service() {
             return
         }
 
+        dismissTarget.hide()
+        recycleVelocityTracker()
+        activeResizeHandle = ResizeHandle.NONE
+
         isLocked = locked
         prefs.edit().putBoolean(KEY_OVERLAY_LOCKED, locked).apply()
         MusicPlaybackBus.setOverlayLocked(locked)
 
-        if (!locked) {
+        if (locked) {
+            container.animate().cancel()
+            container.scaleX = 1f
+            container.scaleY = 1f
+            container.alpha = 1f
+            // Keep "söz bulunamadı" visible briefly on pin instead of vanishing immediately
+            if (trackLyricsNotFound) {
+                trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
+            }
+        } else {
             overlayHiddenForPause = false
             pausedSinceElapsedMs = null
             container.animate().cancel()
+            container.scaleX = 1f
+            container.scaleY = 1f
             container.alpha = 1f
         }
 
@@ -1151,26 +1200,31 @@ class FloatingLyricsService : Service() {
         borderFadeAnimator?.cancel()
         borderFadeAnimator = null
 
-        val chromeViews = listOf(leftGrabPill, rightGrabPill, lockButton)
+        activeResizeHandle = ResizeHandle.NONE
+        editFrameDrawable = buildEditFrameDrawable(ResizeHandle.NONE)
+
         if (isLocked) {
-            lockButton.isClickable = false
+            pinButton.isClickable = false
             if (animate) {
-                chromeViews.forEach { v ->
-                    v.animate().cancel()
-                    v.animate()
-                        .alpha(0f)
-                        .setDuration(180L)
-                        .withEndAction {
-                            if (isLocked) v.visibility = View.GONE
-                        }
-                        .start()
-                }
-                if (container.background === overlayBorderDrawable) {
-                    borderFadeAnimator = ValueAnimator.ofInt(overlayBorderDrawable.alpha, 0).apply {
-                        duration = 180L
+                pinButton.animate().cancel()
+                pinButton.animate()
+                    .alpha(0f)
+                    .setDuration(160L)
+                    .withEndAction {
+                        if (isLocked) pinButton.visibility = View.GONE
+                    }
+                    .start()
+
+                val currentBg = container.background
+                if (currentBg != null && currentBg !is android.graphics.drawable.ColorDrawable) {
+                    editFrameDrawable.alpha = currentBg.alpha
+                    container.background = editFrameDrawable
+                    borderFadeAnimator = ValueAnimator.ofInt(currentBg.alpha, 0).apply {
+                        duration = 160L
                         addUpdateListener { anim ->
-                            overlayBorderDrawable.alpha = anim.animatedValue as Int
-                            if ((anim.animatedValue as Int) == 0 && isLocked) {
+                            val a = anim.animatedValue as Int
+                            editFrameDrawable.alpha = a
+                            if (a == 0 && isLocked) {
                                 container.setBackgroundColor(Color.TRANSPARENT)
                             }
                         }
@@ -1180,41 +1234,32 @@ class FloatingLyricsService : Service() {
                     container.setBackgroundColor(Color.TRANSPARENT)
                 }
             } else {
-                chromeViews.forEach { v ->
-                    v.animate().cancel()
-                    v.alpha = 0f
-                    v.visibility = View.GONE
-                }
+                pinButton.animate().cancel()
+                pinButton.alpha = 0f
+                pinButton.visibility = View.GONE
                 container.setBackgroundColor(Color.TRANSPARENT)
             }
         } else {
-            lockIconView.setImageDrawable(
-                OverlayIcons.padlockDrawable(density, locked = false, iconColor = Color.WHITE)
-            )
-            container.background = overlayBorderDrawable
-            lockButton.isClickable = true
+            container.background = editFrameDrawable
+            pinButton.isClickable = true
             if (animate) {
-                overlayBorderDrawable.alpha = 0
+                editFrameDrawable.alpha = 0
                 borderFadeAnimator = ValueAnimator.ofInt(0, 255).apply {
                     duration = 160L
                     addUpdateListener { anim ->
-                        overlayBorderDrawable.alpha = anim.animatedValue as Int
+                        editFrameDrawable.alpha = anim.animatedValue as Int
                     }
                     start()
                 }
-                chromeViews.forEach { v ->
-                    v.animate().cancel()
-                    v.visibility = View.VISIBLE
-                    v.alpha = 0f
-                    v.animate().alpha(1f).setDuration(160L).start()
-                }
+                pinButton.animate().cancel()
+                pinButton.visibility = View.VISIBLE
+                pinButton.alpha = 0f
+                pinButton.animate().alpha(1f).setDuration(160L).start()
             } else {
-                overlayBorderDrawable.alpha = 255
-                chromeViews.forEach { v ->
-                    v.animate().cancel()
-                    v.alpha = 1f
-                    v.visibility = View.VISIBLE
-                }
+                editFrameDrawable.alpha = 255
+                pinButton.animate().cancel()
+                pinButton.alpha = 1f
+                pinButton.visibility = View.VISIBLE
             }
         }
     }
@@ -1263,7 +1308,9 @@ class FloatingLyricsService : Service() {
                         lastFetchDurationMs = 0L
                         lastFetchMediaId = null
                         currentLines = emptyList()
+                        isFetchingLyrics = false
                         trackLyricsNotFound = false
+                        trackNotFoundAtElapsedMs = null
                         retriedWithEnrichedMetadata = false
                         refreshRenderedState(force = true)
                     }
@@ -1275,12 +1322,17 @@ class FloatingLyricsService : Service() {
                     lastFetchDurationMs = 0L
                     lastFetchMediaId = null
                     currentLines = emptyList()
+                    isFetchingLyrics = true
                     trackLyricsNotFound = false
+                    trackNotFoundAtElapsedMs = null
                     retriedWithEnrichedMetadata = false
                     pausedSinceElapsedMs = null
+                    val wasHiddenForPause = overlayHiddenForPause
                     overlayHiddenForPause = false
-                    if (!isDocked) {
+                    if (!isDocked && wasHiddenForPause) {
                         container.animate().cancel()
+                        container.scaleX = 1f
+                        container.scaleY = 1f
                         container.alpha = 1f
                     }
                     scheduleTrackFetch(track)
@@ -1288,13 +1340,15 @@ class FloatingLyricsService : Service() {
                     return@collect
                 }
 
-                // Auto-retry once if previous lookup missed and richer metadata arrives for same track
                 val gainedDuration = lastFetchDurationMs <= 0L && track.durationMs > 0L
                 val gainedMediaId = lastFetchMediaId.isNullOrBlank() && !track.mediaId.isNullOrBlank()
                 if (trackLyricsNotFound && !retriedWithEnrichedMetadata && (gainedDuration || gainedMediaId)) {
                     retriedWithEnrichedMetadata = true
+                    isFetchingLyrics = true
                     trackLyricsNotFound = false
+                    trackNotFoundAtElapsedMs = null
                     scheduleTrackFetch(track)
+                    refreshRenderedState(force = true)
                 }
             }
         }
@@ -1304,6 +1358,7 @@ class FloatingLyricsService : Service() {
         pendingFetchJob?.cancel()
         fetchJob?.cancel()
         val expectedKey = track.cacheKey
+        isFetchingLyrics = true
         pendingFetchJob = scope.launch {
             delay(TRACK_FETCH_DEBOUNCE_MS)
             val latestTrack = MusicPlaybackBus.state.value.track
@@ -1318,8 +1373,16 @@ class FloatingLyricsService : Service() {
                         onOriginalReady = { lines ->
                             launch(Dispatchers.Main) {
                                 if (currentTrackKey == expectedKey) {
-                                    currentLines = lines
-                                    trackLyricsNotFound = false
+                                    isFetchingLyrics = false
+                                    if (lines.isEmpty()) {
+                                        currentLines = emptyList()
+                                        trackLyricsNotFound = true
+                                        trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
+                                    } else {
+                                        currentLines = lines
+                                        trackLyricsNotFound = false
+                                        trackNotFoundAtElapsedMs = null
+                                    }
                                     refreshRenderedState(force = true)
                                 }
                             }
@@ -1327,6 +1390,7 @@ class FloatingLyricsService : Service() {
                         onTranslationReady = { translatedLines ->
                             launch(Dispatchers.Main) {
                                 if (currentTrackKey == expectedKey) {
+                                    isFetchingLyrics = false
                                     currentLines = translatedLines
                                     refreshRenderedState(force = true)
                                 }
@@ -1335,7 +1399,9 @@ class FloatingLyricsService : Service() {
                         onNotFound = {
                             launch(Dispatchers.Main) {
                                 if (currentTrackKey == expectedKey) {
+                                    isFetchingLyrics = false
                                     trackLyricsNotFound = true
+                                    trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
                                     refreshRenderedState(force = true)
                                 }
                             }
@@ -1346,7 +1412,9 @@ class FloatingLyricsService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "loadTrackLyrics failed for $expectedKey", e)
                     if (currentTrackKey == expectedKey) {
+                        isFetchingLyrics = false
                         trackLyricsNotFound = true
+                        trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
                         refreshRenderedState(force = true)
                     }
                 }
@@ -1367,7 +1435,7 @@ class FloatingLyricsService : Service() {
         val snap = MusicPlaybackBus.state.value
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        // Smooth pause/stop auto-hide when locked in ghost mode
+        // Respect autoHideOnPause (defaults to false in v2.1 so pausing keeps lyrics visible)
         if (isLocked && !isDocked && currentConfig.autoHideOnPause) {
             if (snap.isPlaying) {
                 pausedSinceElapsedMs = null
@@ -1395,24 +1463,55 @@ class FloatingLyricsService : Service() {
         }
 
         val track = snap.track
+        var alphaMult = 1.0f
         val displayState = when {
-            track == null || currentLines.isEmpty() -> {
+            track == null -> {
                 if (!isLocked) {
-                    val previewLine = if (trackLyricsNotFound && track != null) {
-                        LyricLine(0L, "${track.title} — söz bulunamadı", null)
-                    } else {
-                        LyricLine(0L, SAMPLE_EN, SAMPLE_TR)
-                    }
                     LyricSyncEngine.computeDisplayState(
-                        line = previewLine,
+                        line = LyricLine(0L, SAMPLE_EN, SAMPLE_TR),
                         scaleFactor = scaleFactor,
                         displayMode = currentConfig.displayMode,
                         compactThreshold = OverlayGeometry.COMPACT_SCALE_THRESHOLD
                     )
                 } else {
-                    LyricSyncEngine.EMPTY
+                    alphaMult = 0.65f
+                    LyricSyncEngine.DisplayState(
+                        showOriginal = true,
+                        originalText = "♪ Müzik bekleniyor…",
+                        showTurkish = false,
+                        turkishText = ""
+                    )
                 }
             }
+
+            currentLines.isEmpty() -> {
+                val titleLabel = track.title.ifBlank { track.artist.ifBlank { "Müzik çalıyor" } }
+                if (trackLyricsNotFound) {
+                    val notFoundStart = trackNotFoundAtElapsedMs ?: nowElapsed
+                    val showPinnedNotFound = isLocked && (nowElapsed - notFoundStart < NOT_FOUND_PINNED_VISIBLE_MS)
+                    if (!isLocked || showPinnedNotFound) {
+                        alphaMult = if (isLocked) 0.72f else 0.85f
+                        LyricSyncEngine.DisplayState(
+                            showOriginal = true,
+                            originalText = "♪ $titleLabel · söz bulunamadı",
+                            showTurkish = false,
+                            turkishText = ""
+                        )
+                    } else {
+                        LyricSyncEngine.EMPTY
+                    }
+                } else {
+                    // Fetching (never show fake SAMPLE_EN while a real song is playing!)
+                    alphaMult = if (isFetchingLyrics) 0.80f else 0.75f
+                    LyricSyncEngine.DisplayState(
+                        showOriginal = true,
+                        originalText = "♪ $titleLabel",
+                        showTurkish = true,
+                        turkishText = "Sözler yükleniyor…"
+                    )
+                }
+            }
+
             else -> {
                 val rawPos = if (snap.isPlaying) {
                     snap.positionMs + ((nowElapsed - snap.updatedAtElapsedMs) * snap.playbackSpeed).toLong()
@@ -1421,31 +1520,47 @@ class FloatingLyricsService : Service() {
                 }
                 val livePos = (rawPos + currentConfig.syncOffsetMs).coerceAtLeast(0L)
                 val idx = LyricSyncEngine.findActiveLineIndex(currentLines, livePos)
-                val activeLine = if (idx >= 0) currentLines[idx] else null
-                LyricSyncEngine.computeDisplayState(
-                    line = activeLine,
-                    scaleFactor = scaleFactor,
-                    displayMode = currentConfig.displayMode,
-                    compactThreshold = OverlayGeometry.COMPACT_SCALE_THRESHOLD
-                )
+                if (idx < 0) {
+                    val titleLabel = track.title.ifBlank { track.artist.ifBlank { "Müzik çalıyor" } }
+                    alphaMult = 0.72f
+                    LyricSyncEngine.DisplayState(
+                        showOriginal = true,
+                        originalText = "♪ $titleLabel",
+                        showTurkish = false,
+                        turkishText = ""
+                    )
+                } else {
+                    LyricSyncEngine.computeDisplayState(
+                        line = currentLines[idx],
+                        scaleFactor = scaleFactor,
+                        displayMode = currentConfig.displayMode,
+                        compactThreshold = OverlayGeometry.COMPACT_SCALE_THRESHOLD
+                    )
+                }
             }
         }
 
         val displayKey = "${displayState.showOriginal}|${displayState.originalText}|" +
-            "${displayState.showTurkish}|${displayState.turkishText}"
+            "${displayState.showTurkish}|${displayState.turkishText}|$alphaMult"
         if (!force && displayKey == lastDisplayKey) return
 
         val changedText = displayKey != lastDisplayKey
         lastDisplayKey = displayKey
+        lastAlphaMult = alphaMult
 
         applyDisplayState(
             state = displayState,
+            alphaMult = alphaMult,
             animate = changedText && !displayState.isEmpty && !overlayHiddenForPause && !isDocked
         )
     }
 
-    private fun applyDisplayState(state: LyricSyncEngine.DisplayState, animate: Boolean) {
-        val targetAlpha = currentConfig.textOpacity
+    private fun applyDisplayState(
+        state: LyricSyncEngine.DisplayState,
+        alphaMult: Float,
+        animate: Boolean
+    ) {
+        val targetAlpha = currentConfig.textOpacity * alphaMult
 
         if (state.showOriginal) {
             tvOriginal.text = state.originalText
@@ -1562,12 +1677,12 @@ class FloatingLyricsService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val lockLabel = if (isLocked) "Kilidi Aç" else "Sabitle"
+        val lockLabel = if (isLocked) "Düzenle" else "Sabitle"
         val dockLabel = if (isDocked) "Göster" else "Kenara Gizle"
         val statusText = when {
             isDocked -> "Kenarda gizli • Göster veya sekmeye dokun"
             isLocked -> "Sabit • Dokunmalar arkaya geçiyor"
-            else -> "Taşı · Kenardan boyutlandır · Sağa at gizle"
+            else -> "Taşı · Köşeden boyutlandır · Sağa at gizle"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

@@ -2,11 +2,17 @@ package com.duallyrics.overlay
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
+import kotlin.coroutines.resume
 
 data class YtmLyricsResult(
     val syncedLines: List<LyricLine>?,
@@ -25,6 +31,7 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         private const val ANDROID_MUSIC_VERSION = "7.29.52"
         private const val ANDROID_SDK_VERSION = 34
         private const val SONGS_FILTER_PARAMS = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"
+        private const val MAX_VIDEO_ID_CANDIDATES = 3
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
@@ -41,39 +48,69 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         )
     }
 
-    fun fetchLyrics(track: TrackInfo): YtmLyricsResult? {
+    suspend fun fetchLyrics(track: TrackInfo): YtmLyricsResult? {
         val directVideoId = track.mediaId?.takeIf { TrackMetadataCleaner.isValidYouTubeVideoId(it) }
-        var browseId: String? = null
+        val checkedVideoIds = LinkedHashSet<String>(MAX_VIDEO_ID_CANDIDATES)
+        var backupPlain: String? = null
 
         if (directVideoId != null) {
-            browseId = fetchLyricsBrowseId(directVideoId)
-        }
-
-        if (browseId == null) {
-            val searchedVideoId = searchVideoId(track)
-            if (searchedVideoId != null && searchedVideoId != directVideoId) {
-                browseId = fetchLyricsBrowseId(searchedVideoId)
+            checkedVideoIds.add(directVideoId)
+            val directResult = fetchLyricsForVideoId(directVideoId)
+            if (directResult?.syncedLines != null && directResult.syncedLines.any { it.original.isNotBlank() }) {
+                return directResult
+            }
+            if (backupPlain == null && !directResult?.plainText.isNullOrBlank()) {
+                backupPlain = directResult?.plainText
             }
         }
 
-        if (browseId == null) {
-            return null
+        if (checkedVideoIds.size < MAX_VIDEO_ID_CANDIDATES) {
+            val candidates = TrackMetadataCleaner.extractSearchCandidates(track.title, track.artist)
+            val searchedIds = searchVideoIds(candidates, limit = MAX_VIDEO_ID_CANDIDATES)
+            for (videoId in searchedIds) {
+                if (checkedVideoIds.size >= MAX_VIDEO_ID_CANDIDATES) break
+                if (!checkedVideoIds.add(videoId)) continue
+
+                val result = fetchLyricsForVideoId(videoId)
+                if (result?.syncedLines != null && result.syncedLines.any { it.original.isNotBlank() }) {
+                    return result
+                }
+                if (backupPlain == null && !result?.plainText.isNullOrBlank()) {
+                    backupPlain = result?.plainText
+                }
+            }
         }
 
+        return backupPlain?.let { YtmLyricsResult(syncedLines = null, plainText = it) }
+    }
+
+    private suspend fun fetchLyricsForVideoId(videoId: String): YtmLyricsResult? {
+        val browseId = fetchLyricsBrowseId(videoId) ?: return null
         return fetchBrowseLyrics(browseId)
     }
 
-    private fun searchVideoId(track: TrackInfo): String? {
-        val query = "${track.artist} ${track.title}".trim()
-        if (query.isEmpty()) return null
+    private suspend fun searchVideoIds(
+        candidates: List<Pair<String, String>>,
+        limit: Int = MAX_VIDEO_ID_CANDIDATES
+    ): List<String> {
+        for (candidate in candidates.take(2)) {
+            val query = "${candidate.first} ${candidate.second}".trim()
+            if (query.isEmpty()) continue
 
-        val filteredId = executeSearch(query, useSongsFilter = true)
-        if (filteredId != null) return filteredId
+            val filteredIds = executeSearch(query, useSongsFilter = true, limit = limit)
+            if (filteredIds.isNotEmpty()) return filteredIds
 
-        return executeSearch(query, useSongsFilter = false)
+            val unfilteredIds = executeSearch(query, useSongsFilter = false, limit = limit)
+            if (unfilteredIds.isNotEmpty()) return unfilteredIds
+        }
+        return emptyList()
     }
 
-    private fun executeSearch(query: String, useSongsFilter: Boolean): String? {
+    private suspend fun executeSearch(
+        query: String,
+        useSongsFilter: Boolean,
+        limit: Int
+    ): List<String> {
         val payload = JSONObject().apply {
             put("context", buildWebRemixContext())
             put("query", query)
@@ -81,11 +118,11 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
                 put("params", SONGS_FILTER_PARAMS)
             }
         }
-        val body = executePost(SEARCH_URL, payload.toString(), WEB_REMIX_HEADERS) ?: return null
-        return YouTubeTimedLyricsParser.extractVideoId(body)
+        val body = executePost(SEARCH_URL, payload.toString(), WEB_REMIX_HEADERS) ?: return emptyList()
+        return YouTubeTimedLyricsParser.extractVideoIds(body, limit = limit)
     }
 
-    private fun fetchLyricsBrowseId(videoId: String): String? {
+    private suspend fun fetchLyricsBrowseId(videoId: String): String? {
         val payload = JSONObject().apply {
             put("context", buildAndroidMusicContext())
             put("videoId", videoId)
@@ -94,7 +131,7 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         return YouTubeTimedLyricsParser.extractLyricsBrowseId(body)
     }
 
-    private fun fetchBrowseLyrics(browseId: String): YtmLyricsResult? {
+    private suspend fun fetchBrowseLyrics(browseId: String): YtmLyricsResult? {
         val payload = JSONObject().apply {
             put("context", buildAndroidMusicContext())
             put("browseId", browseId)
@@ -137,31 +174,57 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         )
     }
 
-    private fun executePost(
+    private suspend fun executePost(
         url: String,
         bodyJson: String,
         headers: Map<String, String>
-    ): String? {
-        return try {
-            val builder = Request.Builder()
-                .url(url)
-                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
-            for ((name, value) in headers) {
-                builder.header(name, value)
-            }
-            http.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    Log.w(TAG, "InnerTube POST returned HTTP ${resp.code}: $url")
-                    null
-                } else {
-                    resp.body?.string()
+    ): String? = suspendCancellableCoroutine { cont ->
+        val builder = Request.Builder()
+            .url(url)
+            .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+        for ((name, value) in headers) {
+            builder.header(name, value)
+        }
+        val call = http.newCall(builder.build())
+        cont.invokeOnCancellation {
+            call.cancel()
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    if (!call.isCanceled()) {
+                        Log.w(TAG, "InnerTube POST failed: $url", e)
+                    }
+                    cont.resume(null)
                 }
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "InnerTube POST failed: $url", e)
-            null
-        }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val body = response.use { resp ->
+                        if (!resp.isSuccessful) {
+                            Log.w(TAG, "InnerTube POST returned HTTP ${resp.code}: $url")
+                            null
+                        } else {
+                            resp.body?.string()
+                        }
+                    }
+                    if (cont.isActive) {
+                        cont.resume(body)
+                    }
+                } catch (e: CancellationException) {
+                    if (cont.isActive) {
+                        cont.cancel(e)
+                    }
+                } catch (e: Exception) {
+                    if (cont.isActive) {
+                        if (!call.isCanceled()) {
+                            Log.w(TAG, "InnerTube POST response read failed: $url", e)
+                        }
+                        cont.resume(null)
+                    }
+                }
+            }
+        })
     }
 }
