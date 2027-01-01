@@ -5,6 +5,9 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,14 +31,31 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Run unit tests and build Debug APK
-        run: gradle testDebugUnitTest assembleDebug --stacktrace
+      - name: Decode and verify release keystore
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+        run: |
+          echo "$SIGNING_KEYSTORE_B64" | base64 -d > /tmp/duallyrics-release.p12
+          keytool -list -keystore /tmp/duallyrics-release.p12 -storetype PKCS12 -storepass "$SIGNING_KEYSTORE_PASSWORD"
+
+      - name: Run unit tests and build signed Release APK
+        env:
+          SIGNING_KEYSTORE_PATH: /tmp/duallyrics-release.p12
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: gradle testDebugUnitTest assembleRelease --stacktrace
 
       - name: Verify APK output
-        run: ls -lh app/build/outputs/apk/debug/app-debug.apk
+        run: ls -lh app/build/outputs/apk/release/app-release.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DualLyrics-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: DualLyrics-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Cleanup keystore
+        if: always()
+        run: rm -f /tmp/duallyrics-release.p12

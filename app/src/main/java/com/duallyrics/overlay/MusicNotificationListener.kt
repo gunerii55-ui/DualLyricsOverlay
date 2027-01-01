@@ -189,7 +189,15 @@ class MusicNotificationListener : NotificationListenerService() {
 
         val (cleanArtist, cleanTitle) = TrackMetadataCleaner.extractArtistTitle(rawTitle, rawArtist)
         val duration = (meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
-        val track = TrackInfo(title = cleanTitle, artist = cleanArtist, durationMs = duration)
+        val mediaId = meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val track = TrackInfo(
+            title = cleanTitle,
+            artist = cleanArtist,
+            durationMs = duration,
+            mediaId = mediaId
+        )
 
         val playing = pb?.state == PlaybackState.STATE_PLAYING
         val pos = (pb?.position ?: 0L).coerceAtLeast(0L)

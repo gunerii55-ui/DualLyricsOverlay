@@ -9,7 +9,8 @@ data class LyricLine(
 data class TrackInfo(
     val title: String,
     val artist: String,
-    val durationMs: Long
+    val durationMs: Long,
+    val mediaId: String? = null
 ) {
     val cacheKey: String
         get() = TrackMetadataCleaner.cacheKey(artist, title)

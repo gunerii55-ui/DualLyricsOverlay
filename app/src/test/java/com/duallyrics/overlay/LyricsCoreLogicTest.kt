@@ -2,6 +2,7 @@ package com.duallyrics.overlay
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -126,5 +127,197 @@ class LyricsCoreLogicTest {
 
         val wrapped = """{"translations": [{"i": 4, "tr": "Gece bitmiyor"}]}"""
         assertEquals(mapOf(4 to "Gece bitmiyor"), GeminiResponseParser.parseTranslations(wrapped))
+    }
+
+    @Test
+    fun metadataCleaner_stripsAlbumSeparatorsAndExtractsPrimaryArtist() {
+        assertEquals("The Weeknd", TrackMetadataCleaner.cleanArtist("The Weeknd • After Hours"))
+        assertEquals("Duman", TrackMetadataCleaner.cleanArtist("Duman · Belki Alışman Lazım"))
+        assertEquals("The Weeknd", TrackMetadataCleaner.cleanArtist("The Weeknd - Topic • Single"))
+
+        assertEquals("The Weeknd", TrackMetadataCleaner.primaryArtist("The Weeknd & Playboi Carti"))
+        assertEquals("Semicenk", TrackMetadataCleaner.primaryArtist("Semicenk, Reynmen"))
+        assertEquals("Travis Scott", TrackMetadataCleaner.primaryArtist("Travis Scott feat. Drake"))
+        assertEquals("Travis Scott", TrackMetadataCleaner.primaryArtist("Travis Scott ft. Drake"))
+        assertEquals("Semicenk", TrackMetadataCleaner.primaryArtist("Semicenk x Reynmen"))
+        assertEquals("Drake", TrackMetadataCleaner.primaryArtist("Drake with 21 Savage"))
+        assertEquals("Artist", TrackMetadataCleaner.primaryArtist("Artist / Other"))
+        assertEquals("Lil Nas X", TrackMetadataCleaner.primaryArtist("Lil Nas X"))
+    }
+
+    @Test
+    fun metadataCleaner_stripsFeaturingAndEditions() {
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (feat. Playboi Carti)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (ft. Playboi Carti) (Explicit)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (with Guest) (Slowed + Reverb)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless [feat. Guest] (Sped Up)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless feat. Playboi Carti"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (Clean) (Radio Edit)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (Bonus Track)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (Live at Wembley)"))
+        assertEquals("Timeless", TrackMetadataCleaner.stripFeaturingAndEditions("Timeless (Deluxe Edition)"))
+        assertEquals("Batık Gemi", TrackMetadataCleaner.stripFeaturingAndEditions("Batık Gemi [Prod. Metro]"))
+    }
+
+    @Test
+    fun metadataCleaner_validatesYouTubeVideoId() {
+        assertTrue(TrackMetadataCleaner.isValidYouTubeVideoId("E7T5p2H_U_k"))
+        assertTrue(TrackMetadataCleaner.isValidYouTubeVideoId("a4O-abCXsfA"))
+        assertTrue(TrackMetadataCleaner.isValidYouTubeVideoId("MDWUyOcmN3c"))
+        assertFalse(TrackMetadataCleaner.isValidYouTubeVideoId(null))
+        assertFalse(TrackMetadataCleaner.isValidYouTubeVideoId(""))
+        assertFalse(TrackMetadataCleaner.isValidYouTubeVideoId("short"))
+        assertFalse(TrackMetadataCleaner.isValidYouTubeVideoId("tooLong12345"))
+        assertFalse(TrackMetadataCleaner.isValidYouTubeVideoId("bad!chars12"))
+        assertFalse(TrackMetadataCleaner.isValidYouTubeVideoId("E7T5p2H U_k"))
+    }
+
+    @Test
+    fun metadataCleaner_artistMatchesHandlesSpacingDiacriticsAndRejectsFalsePositives() {
+        assertTrue(TrackMetadataCleaner.artistMatches("LVBEL C5", "LVBELC5"))
+        assertTrue(TrackMetadataCleaner.artistMatches("LVBEL C5", "LVBELC5 & Cakal"))
+        assertTrue(TrackMetadataCleaner.artistMatches("The Weeknd", "The Weeknd & Playboi Carti"))
+        assertTrue(TrackMetadataCleaner.artistMatches("Şebnem Ferah", "Sebnem Ferah"))
+        assertTrue(TrackMetadataCleaner.artistMatches("Gülşen", "Gulsen"))
+        assertTrue(TrackMetadataCleaner.artistMatches("Semicenk", "Semicenk • Batık Gemi"))
+        assertTrue(TrackMetadataCleaner.artistMatches("Semicenk & Reynmen", "Semicenk"))
+        assertTrue(TrackMetadataCleaner.artistMatches("NF", "NF"))
+
+        assertFalse(TrackMetadataCleaner.artistMatches("Drake", "Mandrake"))
+        assertFalse(TrackMetadataCleaner.artistMatches("The Weeknd", "The Doors"))
+        assertFalse(TrackMetadataCleaner.artistMatches("Al", "Alan Walker"))
+        assertFalse(TrackMetadataCleaner.artistMatches("Duman", "Dumanlı"))
+        assertFalse(TrackMetadataCleaner.artistMatches("Lil Baby", "Lil Wayne"))
+        assertFalse(TrackMetadataCleaner.artistMatches("", "The Weeknd"))
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_extractsIdsAndParsesTimedAndPlainLyrics() {
+        val searchJson = """{"contents":{"videoId":"E7T5p2H_U_k","other":"x"}}"""
+        assertEquals("E7T5p2H_U_k", YouTubeTimedLyricsParser.extractVideoId(searchJson))
+
+        val nextJson = """{"endpoint":{"browseEndpoint":{"browseId":"MPLYt_NFW7US9FjAt-1"}}}"""
+        assertEquals("MPLYt_NFW7US9FjAt-1", YouTubeTimedLyricsParser.extractLyricsBrowseId(nextJson))
+
+        val timedJson = """
+            {
+              "frameworkUpdates": {
+                "entityBatchUpdate": {
+                  "timedLyricsData": [
+                    {
+                      "lyricLine": "Second \"line\" with ] bracket \\ slash",
+                      "cueRange": {
+                        "startTimeMilliseconds": "12000",
+                        "endTimeMilliseconds": "14000"
+                      }
+                    },
+                    {
+                      "lyricLine": "First line",
+                      "cueRange": {
+                        "startTimeMilliseconds": "2000",
+                        "endTimeMilliseconds": "5000"
+                      }
+                    },
+                    {
+                      "lyricLine": "♪",
+                      "cueRange": {
+                        "startTimeMilliseconds": "15000",
+                        "endTimeMilliseconds": "17000"
+                      }
+                    },
+                    {
+                      "lyricLine": "Final line",
+                      "cueRange": {
+                        "startTimeMilliseconds": "18000",
+                        "endTimeMilliseconds": "20000"
+                      }
+                    }
+                  ],
+                  "sourceMessage": "Source: LyricFind"
+                }
+              }
+            }
+        """.trimIndent()
+
+        val timed = YouTubeTimedLyricsParser.parseTimedLyrics(timedJson)
+        assertEquals(5, timed.size)
+        assertEquals(LyricLine(2_000L, "First line"), timed[0])
+        assertEquals(LyricLine(5_000L, ""), timed[1]) // gap 12000 - 5000 = 7000 > 3500
+        assertEquals(LyricLine(12_000L, "Second \"line\" with ] bracket \\ slash"), timed[2])
+        assertEquals(LyricLine(15_000L, ""), timed[3]) // ♪ mapped to instrumental clear
+        assertEquals(LyricLine(18_000L, "Final line"), timed[4])
+
+        val plainJson = """
+            {
+              "contents": {
+                "musicDescriptionShelfRenderer": {
+                  "header": {"runs": [{"text": "Lyrics"}]},
+                  "description": {
+                    "runs": [{"text": "Line 1 with } brace\n\"Line 2\""}]
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        assertEquals("Line 1 with } brace\n\"Line 2\"", YouTubeTimedLyricsParser.parsePlainLyrics(plainJson))
+        assertNull(YouTubeTimedLyricsParser.parsePlainLyrics("""{"contents":{}}"""))
+    }
+
+    @Test
+    fun plainLyricsPacer_filtersHeadersAndDistributesAcrossWindow() {
+        val raw = """
+            [Intro]
+
+            First line
+            [Chorus]
+            Second line
+            [Nakarat]
+            Third line
+        """.trimIndent()
+
+        val paced = PlainLyricsPacer.pacePlainLyrics(raw, durationMs = 200_000L)
+        assertEquals(3, paced.size)
+        assertEquals(10_000L, paced[0].timeMs) // 5% of 200_000
+        assertEquals("First line", paced[0].original)
+        assertEquals(97_000L, paced[1].timeMs) // midpoint between 10_000 and 184_000
+        assertEquals("Second line", paced[1].original)
+        assertEquals(184_000L, paced[2].timeMs) // 92% of 200_000
+        assertEquals("Third line", paced[2].original)
+
+        val fallback = PlainLyricsPacer.pacePlainLyrics("Only line", durationMs = 0L)
+        assertEquals(1, fallback.size)
+        assertEquals(10_500L, fallback[0].timeMs) // 5% of default 210_000
+
+        assertTrue(PlainLyricsPacer.pacePlainLyrics("[Verse 1]\n\n[Outro]", 180_000L).isEmpty())
+    }
+
+    @Test
+    fun syncEngine_supportsDisplayModes() {
+        val dualLine = LyricLine(1_000L, "Hello world", "Merhaba dünya")
+        val untranslated = LyricLine(2_000L, "No translation", null)
+
+        // AUTO behaves compact < 0.85f and dual >= 0.85f
+        val autoCompact = LyricSyncEngine.computeDisplayState(dualLine, 0.75f, DisplayMode.AUTO)
+        assertFalse(autoCompact.showOriginal)
+        assertTrue(autoCompact.showTurkish)
+        val autoNormal = LyricSyncEngine.computeDisplayState(dualLine, 1.0f, DisplayMode.AUTO)
+        assertTrue(autoNormal.showOriginal)
+        assertTrue(autoNormal.showTurkish)
+
+        // DUAL_ONLY forces both lines even below compact threshold
+        val dualForced = LyricSyncEngine.computeDisplayState(dualLine, 0.70f, DisplayMode.DUAL_ONLY)
+        assertTrue(dualForced.showOriginal)
+        assertTrue(dualForced.showTurkish)
+
+        // TURKISH_ONLY hides original even at large scale when translation exists
+        val trForced = LyricSyncEngine.computeDisplayState(dualLine, 1.25f, DisplayMode.TURKISH_ONLY)
+        assertFalse(trForced.showOriginal)
+        assertTrue(trForced.showTurkish)
+        assertEquals("Merhaba dünya", trForced.turkishText)
+
+        // TURKISH_ONLY falls back to original when no translation exists yet
+        val trFallback = LyricSyncEngine.computeDisplayState(untranslated, 1.0f, DisplayMode.TURKISH_ONLY)
+        assertTrue(trFallback.showOriginal)
+        assertFalse(trFallback.showTurkish)
     }
 }

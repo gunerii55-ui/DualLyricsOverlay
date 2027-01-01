@@ -38,6 +38,7 @@ class LyricsRepository(private val context: Context) {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+    private val ytmClient = YouTubeMusicLyricsClient(http)
 
     suspend fun loadTrackLyrics(
         track: TrackInfo,
@@ -70,22 +71,49 @@ class LyricsRepository(private val context: Context) {
             return@withContext
         }
 
-        // 2. Fetch synced LRC from LRCLIB (3-step waterfall)
-        val syncedLrc = fetchSyncedLrc(cleanTrack)
-        if (syncedLrc.isNullOrBlank()) {
+        // 2. Tier 1: LRCLIB synced multi-variant waterfall (also retains best plain backup)
+        val lrclibResult = fetchFromLrclib(cleanTrack)
+        var resolvedLines: List<LyricLine>? = null
+        val lrclibSynced = lrclibResult.syncedLrc
+        if (!lrclibSynced.isNullOrBlank()) {
+            val parsed = LrcParser.parse(lrclibSynced)
+            if (parsed.any { it.original.isNotBlank() }) {
+                resolvedLines = parsed
+            }
+        }
+
+        // 3. Tier 2: YouTube Music InnerTube (exact timedLyricsData or static plain lyrics)
+        var ytmPlainFallback: String? = null
+        if (resolvedLines == null) {
+            val ytmResult = ytmClient.fetchLyrics(cleanTrack)
+            val ytmSynced = ytmResult?.syncedLines
+            val ytmPlain = ytmResult?.plainText
+            if (ytmSynced != null && ytmSynced.any { it.original.isNotBlank() }) {
+                resolvedLines = ytmSynced
+            } else if (!ytmPlain.isNullOrBlank()) {
+                ytmPlainFallback = ytmPlain
+            }
+        }
+
+        // 4. Tier 3: Graceful plain-lyrics paced fallback (prefer YTM plain, else LRCLIB plain)
+        if (resolvedLines == null) {
+            val plainFallback = ytmPlainFallback ?: lrclibResult.plainLyrics?.takeIf { it.isNotBlank() }
+            if (!plainFallback.isNullOrBlank()) {
+                val paced = PlainLyricsPacer.pacePlainLyrics(plainFallback, cleanTrack.durationMs)
+                if (paced.any { it.original.isNotBlank() }) {
+                    resolvedLines = paced
+                }
+            }
+        }
+
+        if (resolvedLines == null) {
             onNotFound()
             return@withContext
         }
 
-        val parsedLines = LrcParser.parse(syncedLrc)
-        if (parsedLines.none { it.original.isNotBlank() }) {
-            onNotFound()
-            return@withContext
-        }
-
-        val isTurkishSong = TrackMetadataCleaner.isLikelyTurkish(parsedLines)
+        val isTurkishSong = TrackMetadataCleaner.isLikelyTurkish(resolvedLines)
         try {
-            db.saveLyrics(cleanTrack.cacheKey, parsedLines, hasTranslation = isTurkishSong)
+            db.saveLyrics(cleanTrack.cacheKey, resolvedLines, hasTranslation = isTurkishSong)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -93,79 +121,211 @@ class LyricsRepository(private val context: Context) {
         }
 
         // Show original lines immediately even on slow connections
-        onOriginalReady(parsedLines)
+        onOriginalReady(resolvedLines)
 
         // Skip redundant AI translation when the song is already Turkish
         if (isTurkishSong) return@withContext
 
-        // 3. Whole-song contextual idiomatic AI translation
-        translateAndCache(cleanTrack, parsedLines, onTranslationReady)
+        // 5. Whole-song contextual idiomatic AI translation
+        translateAndCache(cleanTrack, resolvedLines, onTranslationReady)
     }
 
-    private fun fetchSyncedLrc(track: TrackInfo): String? {
-        val artistEnc = URLEncoder.encode(track.artist, "UTF-8")
-        val titleEnc = URLEncoder.encode(track.title, "UTF-8")
-        val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
+    private data class LrclibResult(
+        val syncedLrc: String?,
+        val plainLyrics: String?
+    )
 
-        // Step A: Exact lookup
+    private fun fetchFromLrclib(track: TrackInfo): LrclibResult {
+        val durSec = (track.durationMs / 1000L).coerceAtLeast(0L)
+        val cleanArtist = track.artist.trim()
+        val cleanTitle = track.title.trim()
+        val primaryArtist = TrackMetadataCleaner.primaryArtist(cleanArtist)
+        val strippedTitle = TrackMetadataCleaner.stripFeaturingAndEditions(cleanTitle)
+        val hasVariant = primaryArtist != cleanArtist || strippedTitle != cleanTitle
+
+        var backupPlain: String? = null
+        var backupPlainDiff = Long.MAX_VALUE
+
+        fun recordPlain(plain: String?, diff: Long) {
+            if (plain.isNullOrBlank()) return
+            if (backupPlain == null || diff < backupPlainDiff) {
+                backupPlain = plain
+                backupPlainDiff = diff
+            }
+        }
+
+        fun recordPlainFromResult(result: LrclibResult, diffHint: Long = Long.MAX_VALUE / 2) {
+            if (!result.plainLyrics.isNullOrBlank()) {
+                recordPlain(result.plainLyrics, diffHint)
+            }
+        }
+
+        // Step 1: /api/get with cleaned artist + cleaned title
+        if (cleanArtist.isNotEmpty() && cleanTitle.isNotEmpty()) {
+            val get1 = fetchLrclibGet(cleanArtist, cleanTitle, durSec)
+            if (!get1.syncedLrc.isNullOrBlank()) {
+                return LrclibResult(get1.syncedLrc, backupPlain)
+            }
+            recordPlainFromResult(get1, 0L)
+        }
+
+        // Step 2: /api/get with primaryArtist + strippedTitle (when different)
+        if (hasVariant && primaryArtist.isNotEmpty() && strippedTitle.isNotEmpty()) {
+            val get2 = fetchLrclibGet(primaryArtist, strippedTitle, durSec)
+            if (!get2.syncedLrc.isNullOrBlank()) {
+                return LrclibResult(get2.syncedLrc, backupPlain)
+            }
+            recordPlainFromResult(get2, 1L)
+        }
+
+        // Step 3: /api/search?track_name=...&artist_name=... (cleaned, then primary+stripped)
+        if (cleanArtist.isNotEmpty() && cleanTitle.isNotEmpty()) {
+            val artistEnc = URLEncoder.encode(cleanArtist, "UTF-8")
+            val titleEnc = URLEncoder.encode(cleanTitle, "UTF-8")
+            val body = executeGet("https://lrclib.net/api/search?track_name=$titleEnc&artist_name=$artistEnc")
+            if (body != null) {
+                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                if (!cand.syncedLrc.isNullOrBlank()) {
+                    return LrclibResult(cand.syncedLrc, backupPlain)
+                }
+                recordPlainFromResult(cand, 2L)
+            }
+        }
+
+        if (hasVariant && primaryArtist.isNotEmpty() && strippedTitle.isNotEmpty()) {
+            val artistEnc = URLEncoder.encode(primaryArtist, "UTF-8")
+            val titleEnc = URLEncoder.encode(strippedTitle, "UTF-8")
+            val body = executeGet("https://lrclib.net/api/search?track_name=$titleEnc&artist_name=$artistEnc")
+            if (body != null) {
+                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                if (!cand.syncedLrc.isNullOrBlank()) {
+                    return LrclibResult(cand.syncedLrc, backupPlain)
+                }
+                recordPlainFromResult(cand, 3L)
+            }
+        }
+
+        // Step 4: /api/search?q=<primaryArtist> <strippedTitle>
+        val queryArtist = primaryArtist.ifEmpty { cleanArtist }
+        val queryTitle = strippedTitle.ifEmpty { cleanTitle }
+        val freeQueryText = "$queryArtist $queryTitle".trim()
+        if (freeQueryText.isNotEmpty()) {
+            val freeQueryEnc = URLEncoder.encode(freeQueryText, "UTF-8")
+            val body = executeGet("https://lrclib.net/api/search?q=$freeQueryEnc")
+            if (body != null) {
+                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                if (!cand.syncedLrc.isNullOrBlank()) {
+                    return LrclibResult(cand.syncedLrc, backupPlain)
+                }
+                recordPlainFromResult(cand, 4L)
+            }
+        }
+
+        // Step 5: /api/search?q=<strippedTitle> filtered by artistMatches(primaryArtist, candArtist)
+        if (queryTitle.isNotEmpty() && primaryArtist.isNotEmpty()) {
+            val titleQueryEnc = URLEncoder.encode(queryTitle, "UTF-8")
+            val body = executeGet("https://lrclib.net/api/search?q=$titleQueryEnc")
+            if (body != null) {
+                val cand = pickBestLrclibCandidate(body, durSec, filterArtist = primaryArtist)
+                if (!cand.syncedLrc.isNullOrBlank()) {
+                    return LrclibResult(cand.syncedLrc, backupPlain)
+                }
+                recordPlainFromResult(cand, 5L)
+            }
+        }
+
+        return LrclibResult(syncedLrc = null, plainLyrics = backupPlain)
+    }
+
+    private fun fetchLrclibGet(artist: String, title: String, durSec: Long): LrclibResult {
+        val artistEnc = URLEncoder.encode(artist, "UTF-8")
+        val titleEnc = URLEncoder.encode(title, "UTF-8")
         val getUrl = if (durSec > 0L) {
             "https://lrclib.net/api/get?artist_name=$artistEnc&track_name=$titleEnc&duration=$durSec"
         } else {
             "https://lrclib.net/api/get?artist_name=$artistEnc&track_name=$titleEnc"
         }
-        val getBody = executeGet(getUrl)
-        if (getBody != null) {
-            try {
-                val synced = JSONObject(getBody).optString("syncedLyrics", "")
-                if (synced.isNotBlank()) return synced
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed parsing /api/get response", e)
-            }
+        val getBody = executeGet(getUrl) ?: return LrclibResult(null, null)
+        return try {
+            val obj = JSONObject(getBody)
+            val synced = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() }
+            val plain = obj.optString("plainLyrics", "").takeIf { it.isNotBlank() }
+            LrclibResult(syncedLrc = synced, plainLyrics = plain)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed parsing /api/get response", e)
+            LrclibResult(null, null)
         }
-
-        // Step B: Structured search
-        val structuredUrl = "https://lrclib.net/api/search?track_name=$titleEnc&artist_name=$artistEnc"
-        executeGet(structuredUrl)?.let { body ->
-            pickBestSyncedCandidate(body, durSec)?.let { return it }
-        }
-
-        // Step C: Free-text fallback query
-        val freeQuery = URLEncoder.encode("${track.artist} ${track.title}".trim(), "UTF-8")
-        val queryUrl = "https://lrclib.net/api/search?q=$freeQuery"
-        executeGet(queryUrl)?.let { body ->
-            pickBestSyncedCandidate(body, durSec)?.let { return it }
-        }
-
-        return null
     }
 
-    private fun pickBestSyncedCandidate(jsonBody: String, targetDurSec: Long): String? {
+    private fun pickBestLrclibCandidate(
+        jsonBody: String,
+        targetDurSec: Long,
+        filterArtist: String?
+    ): LrclibResult {
         return try {
             val arr = JSONArray(jsonBody)
-            var bestWithinWindow: Pair<Long, String>? = null
-            var bestOverall: Pair<Long, String>? = null
+            var bestSyncedWithinWindow: Pair<Long, String>? = null
+            var bestSyncedOverall: Pair<Long, String>? = null
+            var bestPlainWithinWindow: Pair<Long, String>? = null
+            var bestPlainOverall: Pair<Long, String>? = null
+            var firstSyncedNoDur: String? = null
+            var firstPlainNoDur: String? = null
 
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val synced = obj.optString("syncedLyrics", "")
-                if (synced.isBlank()) continue
+                if (!filterArtist.isNullOrBlank()) {
+                    val candArtist = obj.optString("artistName", "")
+                    if (!TrackMetadataCleaner.artistMatches(filterArtist, candArtist)) {
+                        continue
+                    }
+                }
 
-                if (targetDurSec <= 0L) return synced
+                val synced = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() }
+                val plain = obj.optString("plainLyrics", "").takeIf { it.isNotBlank() }
+                if (synced == null && plain == null) continue
+
+                if (targetDurSec <= 0L) {
+                    if (synced != null && firstSyncedNoDur == null) {
+                        firstSyncedNoDur = synced
+                    }
+                    if (plain != null && firstPlainNoDur == null) {
+                        firstPlainNoDur = plain
+                    }
+                    continue
+                }
 
                 val candDur = obj.optDouble("duration", -1.0).toLong()
                 val diff = if (candDur > 0L) abs(candDur - targetDurSec) else Long.MAX_VALUE / 2
 
-                if (bestOverall == null || diff < bestOverall.first) {
-                    bestOverall = diff to synced
+                if (synced != null) {
+                    if (bestSyncedOverall == null || diff < bestSyncedOverall.first) {
+                        bestSyncedOverall = diff to synced
+                    }
+                    if (diff <= 8L && (bestSyncedWithinWindow == null || diff < bestSyncedWithinWindow.first)) {
+                        bestSyncedWithinWindow = diff to synced
+                    }
                 }
-                if (diff <= 8L && (bestWithinWindow == null || diff < bestWithinWindow.first)) {
-                    bestWithinWindow = diff to synced
+                if (plain != null) {
+                    if (bestPlainOverall == null || diff < bestPlainOverall.first) {
+                        bestPlainOverall = diff to plain
+                    }
+                    if (diff <= 8L && (bestPlainWithinWindow == null || diff < bestPlainWithinWindow.first)) {
+                        bestPlainWithinWindow = diff to plain
+                    }
                 }
             }
-            bestWithinWindow?.second ?: bestOverall?.second
+
+            if (targetDurSec <= 0L) {
+                LrclibResult(syncedLrc = firstSyncedNoDur, plainLyrics = firstPlainNoDur)
+            } else {
+                LrclibResult(
+                    syncedLrc = bestSyncedWithinWindow?.second ?: bestSyncedOverall?.second,
+                    plainLyrics = bestPlainWithinWindow?.second ?: bestPlainOverall?.second
+                )
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Failed parsing /api/search response", e)
-            null
+            LrclibResult(null, null)
         }
     }
 

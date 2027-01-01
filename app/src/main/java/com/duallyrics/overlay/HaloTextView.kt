@@ -19,16 +19,46 @@ class HaloTextView @JvmOverloads constructor(
 ) : AppCompatTextView(context, attrs, defStyleAttr) {
 
     private val density = context.resources.displayMetrics.density
-    private val haloStrokeWidthPx = 4.5f * density
-    private val shadowRadiusPx = 6f * density
-    private val shadowDyPx = 1.5f * density
-    private val haloColor = 0xC8000000.toInt()
-    private val shadowColor = 0xCC000000.toInt()
+    private var currentStrength: HaloStrength = HaloStrength.BALANCED
+    private var haloStrokeWidthPx = 4.5f * density
+    private var shadowRadiusPx = 6f * density
+    private var shadowDyPx = 1.5f * density
+    private var haloColor = 0xC8000000.toInt()
+    private var shadowColor = 0xCC000000.toInt()
 
     init {
         val pad = (6f * density).toInt()
         setPadding(pad, (2f * density).toInt(), pad, (2f * density).toInt())
         includeFontPadding = false
+    }
+
+    fun applyHaloStrength(strength: HaloStrength) {
+        if (currentStrength == strength) return
+        currentStrength = strength
+        when (strength) {
+            HaloStrength.LIGHT -> {
+                haloStrokeWidthPx = 2.6f * density
+                shadowRadiusPx = 3.5f * density
+                shadowDyPx = 1.0f * density
+                haloColor = 0x8A000000.toInt()
+                shadowColor = 0x80000000.toInt()
+            }
+            HaloStrength.BALANCED -> {
+                haloStrokeWidthPx = 4.5f * density
+                shadowRadiusPx = 6.0f * density
+                shadowDyPx = 1.5f * density
+                haloColor = 0xC8000000.toInt()
+                shadowColor = 0xCC000000.toInt()
+            }
+            HaloStrength.STRONG -> {
+                haloStrokeWidthPx = 6.5f * density
+                shadowRadiusPx = 9.0f * density
+                shadowDyPx = 2.0f * density
+                haloColor = 0xF0000000.toInt()
+                shadowColor = 0xEB000000.toInt()
+            }
+        }
+        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {

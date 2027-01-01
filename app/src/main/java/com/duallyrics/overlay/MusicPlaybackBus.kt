@@ -20,6 +20,9 @@ object MusicPlaybackBus {
     private val _isOverlayLocked = MutableStateFlow(false)
     val isOverlayLocked: StateFlow<Boolean> = _isOverlayLocked
 
+    private val _isOverlayDocked = MutableStateFlow(false)
+    val isOverlayDocked: StateFlow<Boolean> = _isOverlayDocked
+
     fun updatePlayback(snapshot: PlaybackSnapshot) {
         _state.value = snapshot
     }
@@ -30,5 +33,9 @@ object MusicPlaybackBus {
 
     fun setOverlayLocked(locked: Boolean) {
         _isOverlayLocked.value = locked
+    }
+
+    fun setOverlayDocked(docked: Boolean) {
+        _isOverlayDocked.value = docked
     }
 }

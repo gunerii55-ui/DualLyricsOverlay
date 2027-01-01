@@ -1,11 +1,14 @@
 package com.duallyrics.overlay
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.text.Normalizer
 import java.util.Locale
 
 object TrackMetadataCleaner {
 
+    private val albumSeparatorRegex = Regex("""\s*[•·]\s*.*$""")
     private val titleBracketNoiseRegex = Regex(
         """\s*[\(\[]\s*(?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|lyrics|hd\s*video|4k\s*video|mv)|lyric\s*video|lyrics|audio|hd|4k|hq|remaster(?:ed)?(?:\s*\d{4})?|music\s*video)\s*[\)\]]""",
         RegexOption.IGNORE_CASE
@@ -13,6 +16,29 @@ object TrackMetadataCleaner {
     private val titleDashNoiseRegex = Regex(
         """\s*[-–—]\s*(?:remaster(?:ed)?(?:\s*\d{4})?|official\s*(?:music\s*)?(?:video|audio|lyric\s*video))\s*$""",
         RegexOption.IGNORE_CASE
+    )
+    private val bracketedFeatRegex = Regex(
+        """\s*[\(\[]\s*(?:(?:feat|ft|prod)\.|\b(?:feat|ft|featuring|with|prod)\b)[^\)\]]*[\)\]]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val bracketedEditionRegex = Regex(
+        """\s*[\(\[]\s*(?:slowed(?:\s*[^\)\]]*)?|sped\s*up(?:\s*[^\)\]]*)?|speed\s*up(?:\s*[^\)\]]*)?|nightcore|explicit|clean|radio\s*edit|bonus\s*track|live(?:\s+[^\)\]]*)?|deluxe(?:\s+[^\)\]]*)?|extended(?:\s+(?:mix|version|edit))?|acoustic(?:\s+version)?|instrumental|album\s*version|single\s*version|original\s*mix|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s*remaster(?:ed)?)\s*[\)\]]""",
+        RegexOption.IGNORE_CASE
+    )
+    private val trailingFeatRegex = Regex(
+        """\s+(?:feat\.?|ft\.?|featuring)\s+.*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val artistSplitRegex = Regex(
+        """\s*[,&/]\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+""",
+        RegexOption.IGNORE_CASE
+    )
+    private val youtubeVideoIdRegex = Regex("""^[a-zA-Z0-9_-]{11}$""")
+    private val combiningMarksRegex = Regex("""\p{M}+""")
+    private val nonAlnumSpaceRegex = Regex("""[^a-z0-9\s]+""")
+    private val nonAlnumRegex = Regex("""[^a-z0-9]+""")
+    private val ignoredArtistTokens = setOf(
+        "the", "and", "feat", "ft", "featuring", "with", "prod", "music", "official", "vevo", "topic"
     )
     private val topicSuffixRegex = Regex("""\s*-\s*Topic\s*$""", RegexOption.IGNORE_CASE)
     private val vevoSuffixRegex = Regex("""(?<=[a-zA-Z0-9])\s*VEVO\s*$""")
@@ -30,10 +56,22 @@ object TrackMetadataCleaner {
 
     fun cleanArtist(raw: String): String {
         var cleaned = raw.trim()
+        cleaned = albumSeparatorRegex.replace(cleaned, "")
         cleaned = topicSuffixRegex.replace(cleaned, "")
         cleaned = vevoSuffixRegex.replace(cleaned, "")
         cleaned = multiSpaceRegex.replace(cleaned, " ").trim()
         return cleaned
+    }
+
+    fun primaryArtist(artist: String): String {
+        val cleaned = cleanArtist(artist)
+        if (cleaned.isEmpty()) return ""
+        val match = artistSplitRegex.find(cleaned)
+        return if (match != null && match.range.first > 0) {
+            cleaned.substring(0, match.range.first).trim()
+        } else {
+            cleaned
+        }
     }
 
     fun cleanTitle(raw: String): String {
@@ -42,6 +80,64 @@ object TrackMetadataCleaner {
         cleaned = titleDashNoiseRegex.replace(cleaned, "")
         cleaned = multiSpaceRegex.replace(cleaned, " ").trim()
         return cleaned
+    }
+
+    fun stripFeaturingAndEditions(title: String): String {
+        val base = cleanTitle(title)
+        var cleaned = bracketedFeatRegex.replace(base, "")
+        cleaned = bracketedEditionRegex.replace(cleaned, "")
+        cleaned = trailingFeatRegex.replace(cleaned, "")
+        cleaned = multiSpaceRegex.replace(cleaned, " ").trim()
+        return cleaned.ifBlank { base }
+    }
+
+    fun isValidYouTubeVideoId(raw: String?): Boolean {
+        return raw != null && youtubeVideoIdRegex.matches(raw)
+    }
+
+    private fun foldAscii(raw: String): String {
+        val pre = raw.replace('ı', 'i').replace('İ', 'i')
+        val decomposed = Normalizer.normalize(pre, Normalizer.Form.NFD)
+        return combiningMarksRegex.replace(decomposed, "").lowercase(Locale.ROOT)
+    }
+
+    fun artistMatches(expectedArtist: String, candidateArtist: String): Boolean {
+        val expClean = cleanArtist(expectedArtist)
+        val candClean = cleanArtist(candidateArtist)
+        if (expClean.isBlank() || candClean.isBlank()) return false
+
+        val expFolded = foldAscii(expClean)
+        val candFolded = foldAscii(candClean)
+        val expCompact = nonAlnumRegex.replace(expFolded, "")
+        val candCompact = nonAlnumRegex.replace(candFolded, "")
+        if (expCompact.isEmpty() || candCompact.isEmpty()) return false
+        if (expCompact == candCompact) return true
+
+        val expPrimaryCompact = nonAlnumRegex.replace(foldAscii(primaryArtist(expClean)), "")
+        val candSegments = artistSplitRegex.split(candClean)
+            .map { nonAlnumRegex.replace(foldAscii(it), "") }
+            .filter { it.isNotEmpty() }
+
+        if (expCompact.length >= 2 && candSegments.any { it == expCompact }) return true
+        if (expPrimaryCompact.length >= 2 && candSegments.any { it == expPrimaryCompact }) return true
+
+        val expTokens = nonAlnumSpaceRegex.replace(expFolded, " ")
+            .trim()
+            .split(multiSpaceRegex)
+            .filter { it.isNotEmpty() && it !in ignoredArtistTokens }
+            .toSet()
+        val candTokens = nonAlnumSpaceRegex.replace(candFolded, " ")
+            .trim()
+            .split(multiSpaceRegex)
+            .filter { it.isNotEmpty() && it !in ignoredArtistTokens }
+            .toSet()
+
+        if (expTokens.isNotEmpty() && candTokens.isNotEmpty()) {
+            if (expTokens.all { it in candTokens } && expTokens.sumOf { it.length } >= 4) {
+                return true
+            }
+        }
+        return false
     }
 
     fun extractArtistTitle(rawTitle: String, rawArtist: String): Pair<String, String> {
@@ -202,28 +298,206 @@ object LyricSyncEngine {
     fun computeDisplayState(
         line: LyricLine?,
         scaleFactor: Float,
+        displayMode: DisplayMode = DisplayMode.AUTO,
         compactThreshold: Float = 0.85f
     ): DisplayState {
         if (line == null || line.original.isBlank()) return EMPTY
 
+        val orig = line.original.trim()
         val tr = line.turkish?.trim().orEmpty()
-        val hasTr = tr.isNotEmpty() && !tr.equals(line.original.trim(), ignoreCase = true)
+        val hasTr = tr.isNotEmpty() && !tr.equals(orig, ignoreCase = true)
 
-        return if (scaleFactor < compactThreshold && hasTr) {
-            DisplayState(
-                showOriginal = false,
-                originalText = "",
-                showTurkish = true,
-                turkishText = tr
-            )
-        } else {
-            DisplayState(
+        return when (displayMode) {
+            DisplayMode.AUTO -> {
+                if (scaleFactor < compactThreshold && hasTr) {
+                    DisplayState(
+                        showOriginal = false,
+                        originalText = "",
+                        showTurkish = true,
+                        turkishText = tr
+                    )
+                } else {
+                    DisplayState(
+                        showOriginal = true,
+                        originalText = orig,
+                        showTurkish = hasTr,
+                        turkishText = if (hasTr) tr else ""
+                    )
+                }
+            }
+            DisplayMode.DUAL_ONLY -> DisplayState(
                 showOriginal = true,
-                originalText = line.original.trim(),
+                originalText = orig,
                 showTurkish = hasTr,
                 turkishText = if (hasTr) tr else ""
             )
+            DisplayMode.TURKISH_ONLY -> {
+                if (hasTr) {
+                    DisplayState(
+                        showOriginal = false,
+                        originalText = "",
+                        showTurkish = true,
+                        turkishText = tr
+                    )
+                } else {
+                    DisplayState(
+                        showOriginal = true,
+                        originalText = orig,
+                        showTurkish = false,
+                        turkishText = ""
+                    )
+                }
+            }
         }
+    }
+}
+
+object PlainLyricsPacer {
+
+    private val sectionHeaderRegex = Regex("""^\[[^\]]+]$""")
+    private const val DEFAULT_DURATION_MS = 210_000L
+    private const val MIN_VALID_DURATION_MS = 15_000L
+
+    fun pacePlainLyrics(plainText: String, durationMs: Long): List<LyricLine> {
+        if (plainText.isBlank()) return emptyList()
+
+        val cleanedLines = plainText.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !sectionHeaderRegex.matches(it) }
+            .toList()
+
+        if (cleanedLines.isEmpty()) return emptyList()
+
+        val effectiveDurationMs = durationMs.takeIf { it > MIN_VALID_DURATION_MS } ?: DEFAULT_DURATION_MS
+        val startMs = (effectiveDurationMs * 0.05).toLong()
+        val endMs = (effectiveDurationMs * 0.92).toLong()
+
+        if (cleanedLines.size == 1) {
+            return listOf(LyricLine(timeMs = startMs, original = cleanedLines[0]))
+        }
+
+        val spanMs = (endMs - startMs).coerceAtLeast(1L)
+        val denominator = (cleanedLines.size - 1).toDouble()
+        return cleanedLines.mapIndexed { idx, text ->
+            val timeMs = startMs + ((idx / denominator) * spanMs).toLong()
+            LyricLine(timeMs = timeMs, original = text)
+        }
+    }
+}
+
+object YouTubeTimedLyricsParser {
+
+    private val videoIdRegex = Regex(""""videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
+    private val browseIdRegex = Regex(""""browseId"\s*:\s*"(MPLYt_[^"]+)"""")
+    private val timedDataStartRegex = Regex(""""timedLyricsData"\s*:\s*\[""")
+    private val descShelfStartRegex = Regex(""""musicDescriptionShelfRenderer"\s*:\s*\{""")
+    private const val INSTRUMENTAL_GAP_MS = 3500L
+
+    fun extractVideoId(searchJson: String): String? {
+        return videoIdRegex.find(searchJson)?.groupValues?.get(1)
+    }
+
+    fun extractLyricsBrowseId(nextJson: String): String? {
+        return browseIdRegex.find(nextJson)?.groupValues?.get(1)
+    }
+
+    fun parseTimedLyrics(browseJson: String): List<LyricLine> {
+        val match = timedDataStartRegex.find(browseJson) ?: return emptyList()
+        val arrayJson = extractBalancedJson(browseJson, match.range.last, '[', ']') ?: return emptyList()
+
+        val rawEntries = mutableListOf<Triple<Long, Long, String>>()
+        try {
+            val arr = JSONArray(arrayJson)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val cue = obj.optJSONObject("cueRange") ?: continue
+                val startMs = cue.optString("startTimeMilliseconds", "").toLongOrNull()?.coerceAtLeast(0L)
+                    ?: continue
+                val endMs = cue.optString("endTimeMilliseconds", "").toLongOrNull()?.coerceAtLeast(startMs)
+                    ?: startMs
+                val rawLine = obj.optString("lyricLine", "").trim()
+                val text = if (rawLine.isEmpty() || rawLine.all { it == '♪' || it == '♫' || it.isWhitespace() }) {
+                    ""
+                } else {
+                    rawLine
+                }
+                rawEntries.add(Triple(startMs, endMs, text))
+            }
+        } catch (_: JSONException) {
+            return emptyList()
+        }
+
+        if (rawEntries.isEmpty()) return emptyList()
+        rawEntries.sortBy { it.first }
+
+        val result = ArrayList<LyricLine>(rawEntries.size + 4)
+        for (i in rawEntries.indices) {
+            val (startMs, endMs, text) = rawEntries[i]
+            result.add(LyricLine(timeMs = startMs, original = text))
+            if (text.isNotEmpty() && i + 1 < rawEntries.size) {
+                val nextStartMs = rawEntries[i + 1].first
+                if (endMs > startMs && endMs < nextStartMs && (nextStartMs - endMs) > INSTRUMENTAL_GAP_MS) {
+                    result.add(LyricLine(timeMs = endMs, original = ""))
+                }
+            }
+        }
+        return result.sortedBy { it.timeMs }
+    }
+
+    fun parsePlainLyrics(browseJson: String): String? {
+        val match = descShelfStartRegex.find(browseJson) ?: return null
+        val objJson = extractBalancedJson(browseJson, match.range.last, '{', '}') ?: return null
+
+        return try {
+            val shelf = JSONObject(objJson)
+            val runs = shelf.optJSONObject("description")?.optJSONArray("runs") ?: return null
+            if (runs.length() == 0) return null
+            val sb = StringBuilder()
+            for (i in 0 until runs.length()) {
+                val runText = runs.optJSONObject(i)?.optString("text", "").orEmpty()
+                sb.append(runText)
+            }
+            sb.toString().trim().takeIf { it.isNotEmpty() }
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    private fun extractBalancedJson(
+        input: String,
+        openIndex: Int,
+        openChar: Char,
+        closeChar: Char
+    ): String? {
+        if (openIndex !in input.indices || input[openIndex] != openChar) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+
+        for (i in openIndex until input.length) {
+            val ch = input[i]
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    openChar -> depth++
+                    closeChar -> {
+                        depth--
+                        if (depth == 0) {
+                            return input.substring(openIndex, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 }
 
