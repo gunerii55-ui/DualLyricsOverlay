@@ -299,6 +299,7 @@ class LyricsRepository(private val context: Context) {
 
             // Late YTM fallback only if YTM timed out at 4s and no other synced source hit
             val lateYtmRes = if (ytmRes == null && ytmDeferred.isActive) {
+                Log.w(TAG, "YTM timed out at ${YTM_PRIORITY_TIMEOUT_MS}ms for ${cleanTrack.cacheKey}; awaiting late fallback")
                 withTimeoutOrNull(YTM_LATE_FALLBACK_TIMEOUT_MS) {
                     ytmDeferred.await()
                 }
@@ -309,6 +310,12 @@ class LyricsRepository(private val context: Context) {
             ytmDeferred.cancel()
             val lateYtmSynced = lateYtmRes?.syncedLines?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
             val finalYtmPlain = ytmPlain ?: lateYtmRes?.plainText?.takeIf { it.isNotBlank() }
+            if (lateYtmSynced == null && finalYtmPlain == null && lrcPlain == null) {
+                Log.w(
+                    TAG,
+                    "All tiers empty for ${cleanTrack.cacheKey}: ytmResNull=${ytmRes == null} lateYtmNull=${lateYtmRes == null} betterNull=${betterSynced == null} lrcSyncedNull=${lrcSynced == null}"
+                )
+            }
 
             FetchOutcome(
                 syncedLines = lateYtmSynced,

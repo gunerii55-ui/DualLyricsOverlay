@@ -66,6 +66,7 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
                 // return immediately instead of wasting seconds downloading extra candidates.
                 return directResult
             }
+            Log.w(TAG, "directVideoId=$directVideoId yielded no lyrics; falling back to search")
         }
 
         if (checkedVideoIds.size < MAX_VIDEO_ID_CANDIDATES) {
@@ -162,13 +163,18 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             }
         }
         val body = executePost(SEARCH_URL, payload.toString(), WEB_REMIX_HEADERS) ?: return emptyList()
-        return YouTubeTimedLyricsParser.extractSearchCandidates(
+        val ids = YouTubeTimedLyricsParser.extractSearchCandidates(
             searchJson = body,
             expectedTitle = expectedTitle,
             expectedArtist = expectedArtist,
             limit = limit,
             expectedDurationMs = expectedDurationMs
         )
+        if (ids.isEmpty()) {
+            val hasVid = body.contains("videoId")
+            Log.w(TAG, "No search match for query='$query' songsFilter=$useSongsFilter len=${body.length} hasVid=$hasVid")
+        }
+        return ids
     }
 
     private suspend fun fetchLyricsBrowseId(videoId: String): String? {
@@ -290,7 +296,8 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
                 try {
                     val body = response.use { resp ->
                         if (!resp.isSuccessful) {
-                            Log.w(TAG, "InnerTube POST returned HTTP ${resp.code}: $url")
+                            val errSnippet = resp.body?.string()?.take(160)?.replace('\n', ' ').orEmpty()
+                            Log.w(TAG, "InnerTube POST returned HTTP ${resp.code}: $url body=$errSnippet")
                             null
                         } else {
                             resp.body?.string()
