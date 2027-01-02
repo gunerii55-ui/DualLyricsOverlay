@@ -8,6 +8,8 @@ import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
@@ -69,6 +71,7 @@ class MusicNotificationListener : NotificationListenerService() {
     )
 
     private var sessionManager: MediaSessionManager? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val trackedControllers = LinkedHashMap<MediaSession.Token, MediaController>()
     @Volatile
     private var lastPublishedStamp: PublishedSessionStamp? = null
@@ -98,7 +101,7 @@ class MusicNotificationListener : NotificationListenerService() {
         val component = ComponentName(this, MusicNotificationListener::class.java)
         try {
             sessionManager = getSystemService(MediaSessionManager::class.java)?.also { mgr ->
-                mgr.addOnActiveSessionsChangedListener(sessionsListener, component)
+                mgr.addOnActiveSessionsChangedListener(sessionsListener, component, mainHandler)
                 syncControllers(mgr.getActiveSessions(component))
             }
         } catch (e: SecurityException) {
@@ -166,7 +169,7 @@ class MusicNotificationListener : NotificationListenerService() {
             val token = ctrl.sessionToken
             if (token !in trackedControllers) {
                 try {
-                    ctrl.registerCallback(controllerCallback)
+                    ctrl.registerCallback(controllerCallback, mainHandler)
                     trackedControllers[token] = ctrl
                 } catch (e: Exception) {
                     Log.w(TAG, "registerCallback failed for ${ctrl.packageName}", e)
