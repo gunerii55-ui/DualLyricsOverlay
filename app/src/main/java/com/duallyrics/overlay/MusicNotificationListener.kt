@@ -2,20 +2,22 @@ package com.duallyrics.overlay
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.SystemClock
+import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
+import androidx.core.content.ContextCompat
 
 class MusicNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "DualLyricsListener"
-        private const val YT_MUSIC_PACKAGE = "com.google.android.apps.youtube.music"
 
         @Volatile
         private var instance: MusicNotificationListener? = null
@@ -57,6 +59,7 @@ class MusicNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        OverlaySettingsStore.init(this)
         instance = this
         val component = ComponentName(this, MusicNotificationListener::class.java)
         try {
@@ -139,8 +142,18 @@ class MusicNotificationListener : NotificationListenerService() {
         publishBestSession()
     }
 
-    private fun pickBestController(controllers: Collection<MediaController>): MediaController? {
+    private fun pickBestController(
+        controllers: Collection<MediaController>,
+        onlyYouTubeMusic: Boolean
+    ): MediaController? {
         if (controllers.isEmpty()) return null
+
+        val candidates = if (onlyYouTubeMusic) {
+            controllers.filter { AutoSessionController.isYouTubeMusicPackage(it.packageName) }
+        } else {
+            controllers.toList()
+        }
+        if (candidates.isEmpty()) return null
 
         fun isPlaying(c: MediaController): Boolean =
             c.playbackState?.state == PlaybackState.STATE_PLAYING
@@ -148,11 +161,11 @@ class MusicNotificationListener : NotificationListenerService() {
         fun hasTitle(c: MediaController): Boolean =
             extractRawTitle(c.metadata).isNotBlank()
 
-        return controllers.firstOrNull { it.packageName == YT_MUSIC_PACKAGE && isPlaying(it) }
-            ?: controllers.firstOrNull { isPlaying(it) && hasTitle(it) }
-            ?: controllers.firstOrNull { it.packageName == YT_MUSIC_PACKAGE && hasTitle(it) }
-            ?: controllers.firstOrNull { it.packageName == YT_MUSIC_PACKAGE }
-            ?: controllers.firstOrNull { hasTitle(it) }
+        return candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) && isPlaying(it) }
+            ?: candidates.firstOrNull { isPlaying(it) && hasTitle(it) }
+            ?: candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) && hasTitle(it) }
+            ?: candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) }
+            ?: candidates.firstOrNull { hasTitle(it) }
     }
 
     private fun extractRawTitle(meta: MediaMetadata?): String {
@@ -171,9 +184,21 @@ class MusicNotificationListener : NotificationListenerService() {
     }
 
     private fun publishBestSession() {
-        val chosen = pickBestController(trackedControllers.values)
+        val config = OverlaySettingsStore.get(this)
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val chosen = pickBestController(trackedControllers.values, config.onlyYouTubeMusic)
+
         if (chosen == null) {
             MusicPlaybackBus.updatePlayback(PlaybackSnapshot())
+            MusicPlaybackBus.sessionController.shouldAutoStart(
+                nowElapsedMs = nowElapsed,
+                isPlaying = false,
+                isTargetApp = false,
+                hasTrack = false,
+                isServiceRunning = MusicPlaybackBus.isServiceRunning.value,
+                autoStartEnabled = config.autoStartOnYouTubeMusic,
+                hasOverlayPermission = Settings.canDrawOverlays(this)
+            )
             return
         }
 
@@ -181,9 +206,23 @@ class MusicNotificationListener : NotificationListenerService() {
         val pb = chosen.playbackState
         val rawTitle = extractRawTitle(meta)
         val rawArtist = extractRawArtist(meta)
+        val isTarget = if (config.onlyYouTubeMusic) {
+            AutoSessionController.isYouTubeMusicPackage(chosen.packageName)
+        } else {
+            true
+        }
 
         if (rawTitle.isBlank()) {
-            MusicPlaybackBus.updatePlayback(PlaybackSnapshot())
+            MusicPlaybackBus.updatePlayback(PlaybackSnapshot(sourcePackage = chosen.packageName))
+            MusicPlaybackBus.sessionController.shouldAutoStart(
+                nowElapsedMs = nowElapsed,
+                isPlaying = false,
+                isTargetApp = isTarget,
+                hasTrack = false,
+                isServiceRunning = MusicPlaybackBus.isServiceRunning.value,
+                autoStartEnabled = config.autoStartOnYouTubeMusic,
+                hasOverlayPermission = Settings.canDrawOverlays(this)
+            )
             return
         }
 
@@ -203,7 +242,7 @@ class MusicNotificationListener : NotificationListenerService() {
         val pos = (pb?.position ?: 0L).coerceAtLeast(0L)
         val speed = (pb?.playbackSpeed ?: 1.0f).takeIf { it > 0f } ?: 1.0f
         val updatedAt = (pb?.lastPositionUpdateTime ?: 0L).takeIf { it > 0L }
-            ?: SystemClock.elapsedRealtime()
+            ?: nowElapsed
 
         MusicPlaybackBus.updatePlayback(
             PlaybackSnapshot(
@@ -211,8 +250,29 @@ class MusicNotificationListener : NotificationListenerService() {
                 isPlaying = playing,
                 positionMs = pos,
                 playbackSpeed = speed,
-                updatedAtElapsedMs = updatedAt
+                updatedAtElapsedMs = updatedAt,
+                sourcePackage = chosen.packageName
             )
         )
+
+        val shouldStart = MusicPlaybackBus.sessionController.shouldAutoStart(
+            nowElapsedMs = nowElapsed,
+            isPlaying = playing,
+            isTargetApp = isTarget,
+            hasTrack = true,
+            isServiceRunning = MusicPlaybackBus.isServiceRunning.value,
+            autoStartEnabled = config.autoStartOnYouTubeMusic,
+            hasOverlayPermission = Settings.canDrawOverlays(this)
+        )
+        if (shouldStart) {
+            try {
+                val startIntent = Intent(this, FloatingLyricsService::class.java).apply {
+                    action = FloatingLyricsService.ACTION_AUTO_START
+                }
+                ContextCompat.startForegroundService(this, startIntent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Auto-start FloatingLyricsService failed", e)
+            }
+        }
     }
 }

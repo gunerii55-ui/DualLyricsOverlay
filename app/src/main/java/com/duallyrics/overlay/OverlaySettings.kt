@@ -14,13 +14,20 @@ data class OverlayConfig(
     val textOpacity: Float = 1.0f,
     val haloStrength: HaloStrength = HaloStrength.BALANCED,
     val displayMode: DisplayMode = DisplayMode.AUTO,
-    val autoHideOnPause: Boolean = false,
-    val pauseHideDelaySec: Int = 4,
+    val autoHideOnPause: Boolean = true,
+    val pauseHideDelaySec: Int = 1,
     val syncOffsetMs: Long = 0L,
-    val autoLockOnUndock: Boolean = false
+    val autoLockOnUndock: Boolean = false,
+    val autoStartOnYouTubeMusic: Boolean = true,
+    val onlyYouTubeMusic: Boolean = true,
+    val ghostTouchThroughByDefault: Boolean = false,
+    val showNextLinePreview: Boolean = false
 )
 
 object OverlaySettingsStore {
+    private const val KEY_CONFIG_SCHEMA_VERSION = "cfg_schema_ver"
+    private const val CURRENT_SCHEMA_VERSION = 2
+
     private const val KEY_TRANSLATION_COLOR = "cfg_translation_color_hex"
     private const val KEY_TEXT_OPACITY = "cfg_text_opacity"
     private const val KEY_HALO_STRENGTH = "cfg_halo_strength"
@@ -29,6 +36,10 @@ object OverlaySettingsStore {
     private const val KEY_PAUSE_HIDE_DELAY_SEC = "cfg_pause_hide_delay_sec"
     private const val KEY_SYNC_OFFSET_MS = "cfg_sync_offset_ms"
     private const val KEY_AUTO_LOCK_ON_UNDOCK = "cfg_auto_lock_on_undock"
+    private const val KEY_AUTO_START_YTM = "cfg_auto_start_ytm"
+    private const val KEY_ONLY_YTM = "cfg_only_ytm"
+    private const val KEY_GHOST_TOUCH_DEFAULT = "cfg_ghost_touch_default"
+    private const val KEY_SHOW_NEXT_LINE = "cfg_show_next_line"
 
     private const val DEFAULT_COLOR_HEX = "#FFE082"
     private val hexColorRegex = Regex("^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
@@ -45,6 +56,7 @@ object OverlaySettingsStore {
         synchronized(lock) {
             if (initialized) return
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            migrateIfNeeded(prefs)
             _configFlow.value = readConfig(prefs)
             initialized = true
         }
@@ -60,6 +72,7 @@ object OverlaySettingsStore {
     fun update(context: Context, transform: (OverlayConfig) -> OverlayConfig): OverlayConfig {
         synchronized(lock) {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            migrateIfNeeded(prefs)
             val current = if (initialized) _configFlow.value else readConfig(prefs)
             val updated = sanitize(transform(current))
             writeConfig(prefs, updated)
@@ -69,15 +82,35 @@ object OverlaySettingsStore {
         }
     }
 
+    private fun migrateIfNeeded(prefs: SharedPreferences) {
+        val version = prefs.getInt(KEY_CONFIG_SCHEMA_VERSION, 0)
+        if (version >= CURRENT_SCHEMA_VERSION) return
+        // One-time upgrade from v2.0/v2.1: switch pause behavior to auto-hide (1s) and enable YTM auto-start
+        // while preserving appearance, sync offset, API key, position, and size.
+        prefs.edit()
+            .putBoolean(KEY_AUTO_HIDE_ON_PAUSE, true)
+            .putInt(KEY_PAUSE_HIDE_DELAY_SEC, 1)
+            .putBoolean(KEY_AUTO_START_YTM, true)
+            .putBoolean(KEY_ONLY_YTM, true)
+            .putBoolean(KEY_GHOST_TOUCH_DEFAULT, false)
+            .putBoolean(KEY_SHOW_NEXT_LINE, false)
+            .putInt(KEY_CONFIG_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
+            .apply()
+    }
+
     private fun readConfig(prefs: SharedPreferences): OverlayConfig {
         val rawColor = prefs.getString(KEY_TRANSLATION_COLOR, DEFAULT_COLOR_HEX) ?: DEFAULT_COLOR_HEX
         val rawOpacity = prefs.getFloat(KEY_TEXT_OPACITY, 1.0f)
         val rawHalo = prefs.getString(KEY_HALO_STRENGTH, HaloStrength.BALANCED.name)
         val rawMode = prefs.getString(KEY_DISPLAY_MODE, DisplayMode.AUTO.name)
-        val autoHide = prefs.getBoolean(KEY_AUTO_HIDE_ON_PAUSE, false)
-        val rawDelay = prefs.getInt(KEY_PAUSE_HIDE_DELAY_SEC, 4)
+        val autoHide = prefs.getBoolean(KEY_AUTO_HIDE_ON_PAUSE, true)
+        val rawDelay = prefs.getInt(KEY_PAUSE_HIDE_DELAY_SEC, 1)
         val rawSyncOffset = prefs.getLong(KEY_SYNC_OFFSET_MS, 0L)
         val autoLockOnUndock = prefs.getBoolean(KEY_AUTO_LOCK_ON_UNDOCK, false)
+        val autoStartYtm = prefs.getBoolean(KEY_AUTO_START_YTM, true)
+        val onlyYtm = prefs.getBoolean(KEY_ONLY_YTM, true)
+        val ghostDefault = prefs.getBoolean(KEY_GHOST_TOUCH_DEFAULT, false)
+        val showNextLine = prefs.getBoolean(KEY_SHOW_NEXT_LINE, false)
 
         return sanitize(
             OverlayConfig(
@@ -88,7 +121,11 @@ object OverlaySettingsStore {
                 autoHideOnPause = autoHide,
                 pauseHideDelaySec = rawDelay,
                 syncOffsetMs = rawSyncOffset,
-                autoLockOnUndock = autoLockOnUndock
+                autoLockOnUndock = autoLockOnUndock,
+                autoStartOnYouTubeMusic = autoStartYtm,
+                onlyYouTubeMusic = onlyYtm,
+                ghostTouchThroughByDefault = ghostDefault,
+                showNextLinePreview = showNextLine
             )
         )
     }
@@ -103,6 +140,11 @@ object OverlaySettingsStore {
             .putInt(KEY_PAUSE_HIDE_DELAY_SEC, config.pauseHideDelaySec)
             .putLong(KEY_SYNC_OFFSET_MS, config.syncOffsetMs)
             .putBoolean(KEY_AUTO_LOCK_ON_UNDOCK, config.autoLockOnUndock)
+            .putBoolean(KEY_AUTO_START_YTM, config.autoStartOnYouTubeMusic)
+            .putBoolean(KEY_ONLY_YTM, config.onlyYouTubeMusic)
+            .putBoolean(KEY_GHOST_TOUCH_DEFAULT, config.ghostTouchThroughByDefault)
+            .putBoolean(KEY_SHOW_NEXT_LINE, config.showNextLinePreview)
+            .putInt(KEY_CONFIG_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
             .apply()
     }
 

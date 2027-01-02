@@ -18,6 +18,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
@@ -86,7 +87,7 @@ class MainActivity : AppCompatActivity() {
             "#A5D6A7",
             "#CE93D8"
         )
-        private val PAUSE_DELAY_OPTIONS = listOf(2, 4, 8)
+        private val PAUSE_DELAY_OPTIONS = listOf(1, 2, 4)
         private const val SYNC_STEP_MS = 250L
         private const val SYNC_MIN_MS = -2000L
         private const val SYNC_MAX_MS = 2000L
@@ -120,6 +121,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
+    private lateinit var statusSubtitle: TextView
     private lateinit var btnPrimary: TextView
     private lateinit var btnStop: TextView
     private lateinit var runningTip: TextView
@@ -130,12 +132,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var opacitySeekBar: SeekBar
     private val haloButtons = LinkedHashMap<HaloStrength, TextView>()
     private val modeButtons = LinkedHashMap<DisplayMode, TextView>()
+    private lateinit var nextLineSwitch: SwitchMaterial
 
+    private lateinit var autoStartSwitch: SwitchMaterial
+    private lateinit var onlyYtmSwitch: SwitchMaterial
     private lateinit var autoHideSwitch: SwitchMaterial
     private val delayChipViews = LinkedHashMap<Int, TextView>()
     private lateinit var delayChipsRow: LinearLayout
+    private lateinit var ghostDefaultSwitch: SwitchMaterial
     private lateinit var syncValueText: TextView
     private lateinit var autoLockSwitch: SwitchMaterial
+    private lateinit var btnBatteryOpt: TextView
 
     private lateinit var apiKeyInput: EditText
     private lateinit var apiEyeButton: ImageButton
@@ -484,7 +491,17 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { sendServiceAction(FloatingLyricsService.ACTION_STOP) }
         }
 
+        statusSubtitle = TextView(this).apply {
+            text = "YouTube Music çalınca otomatik açılır"
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            layoutParams = matchWrap(topDp = 10)
+        }
+
         controlCard.addView(statusPill)
+        controlCard.addView(statusSubtitle)
         controlCard.addView(btnPrimary)
         controlCard.addView(btnStop)
         content.addView(controlCard)
@@ -497,7 +514,7 @@ class MainActivity : AppCompatActivity() {
 
         // 1-line running tip
         runningTip = TextView(this).apply {
-            text = "Köşeden her yöne boyutlandır · Sağa at gizle · Alta ✕ kapat"
+            text = "Sürükle · Dokun boyutlandır · Sağa at gizle · Alta ✕ kapat"
             setTextColor(COLOR_TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             gravity = Gravity.CENTER
@@ -650,11 +667,56 @@ class MainActivity : AppCompatActivity() {
             modeRow.addView(btn)
         }
         appearanceCard.addView(modeRow)
+
+        appearanceCard.addView(dividerLine().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply { topMargin = dp(14); bottomMargin = dp(10) }
+        })
+
+        nextLineSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                OverlaySettingsStore.update(this@MainActivity) {
+                    it.copy(showNextLinePreview = checked)
+                }
+            }
+        }
+        appearanceCard.addView(switchRow("Sonraki Satır Önizleme", nextLineSwitch))
         content.addView(appearanceCard)
 
         // Section 2: Davranış & Senkron
         content.addView(sectionTitle("Davranış & Senkron", topDp = 18))
         val behaviorCard = settingsCard()
+
+        autoStartSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                OverlaySettingsStore.update(this@MainActivity) {
+                    it.copy(autoStartOnYouTubeMusic = checked)
+                }
+            }
+        }
+        behaviorCard.addView(switchRow("YouTube Music Açılınca Otomatik Başlat", autoStartSwitch))
+
+        onlyYtmSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                OverlaySettingsStore.update(this@MainActivity) {
+                    it.copy(onlyYouTubeMusic = checked)
+                }
+            }
+        }
+        behaviorCard.addView(
+            switchRow("Sadece YouTube Music", onlyYtmSwitch).apply {
+                layoutParams = matchWrap(topDp = 8, bottomDp = 10)
+            }
+        )
+
+        behaviorCard.addView(dividerLine().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply { bottomMargin = dp(10) }
+        })
 
         autoHideSwitch = createStyledSwitch { checked ->
             if (!isBindingConfig) {
@@ -663,7 +725,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        behaviorCard.addView(switchRow("Duraklatınca Gizle", autoHideSwitch))
+        behaviorCard.addView(switchRow("Müzik Durunca Gizle", autoHideSwitch))
 
         delayChipsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -722,6 +784,19 @@ class MainActivity : AppCompatActivity() {
 
         behaviorCard.addView(dividerLine())
 
+        ghostDefaultSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                OverlaySettingsStore.update(this@MainActivity) {
+                    it.copy(ghostTouchThroughByDefault = checked)
+                }
+            }
+        }
+        behaviorCard.addView(
+            switchRow("Varsayılan Hayalet Mod (Dokunma Geçir)", ghostDefaultSwitch).apply {
+                layoutParams = matchWrap(topDp = 2, bottomDp = 8)
+            }
+        )
+
         autoLockSwitch = createStyledSwitch { checked ->
             if (!isBindingConfig) {
                 OverlaySettingsStore.update(this@MainActivity) {
@@ -731,9 +806,28 @@ class MainActivity : AppCompatActivity() {
         }
         behaviorCard.addView(
             switchRow("Kenardan Çekince Otomatik Sabitle", autoLockSwitch).apply {
-                layoutParams = matchWrap(topDp = 10, bottomDp = 10)
+                layoutParams = matchWrap(topDp = 4, bottomDp = 10)
             }
         )
+
+        btnBatteryOpt = TextView(this).apply {
+            text = "Pil Kısıtlamasını Kaldır"
+            setTextColor(COLOR_GOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            background = roundedRect(COLOR_GOLD_DIM_BG, dp(12).toFloat(), COLOR_GOLD_STROKE, dp(1))
+            layoutParams = matchWrap(topDp = 2, bottomDp = 8)
+            setOnClickListener {
+                openExternalIntent(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                    "Pil ayarları açılamadı"
+                )
+            }
+        }
+        behaviorCard.addView(btnBatteryOpt)
 
         val btnResetPos = TextView(this).apply {
             text = "Konumu Ortala"
@@ -937,6 +1031,11 @@ class MainActivity : AppCompatActivity() {
                 styleSegmentButton(btn, mode == config.displayMode)
             }
 
+            nextLineSwitch.isChecked = config.showNextLinePreview
+            autoStartSwitch.isChecked = config.autoStartOnYouTubeMusic
+            onlyYtmSwitch.isChecked = config.onlyYouTubeMusic
+            ghostDefaultSwitch.isChecked = config.ghostTouchThroughByDefault
+
             autoHideSwitch.isChecked = config.autoHideOnPause
             delayChipsRow.alpha = if (config.autoHideOnPause) 1f else 0.4f
             delayChipViews.forEach { (sec, chip) ->
@@ -1007,6 +1106,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         persistApiKey(apiKeyInput.text?.toString().orEmpty())
+        MusicPlaybackBus.clearUserDismissed()
 
         try {
             ContextCompat.startForegroundService(
@@ -1037,19 +1137,35 @@ class MainActivity : AppCompatActivity() {
         val running = MusicPlaybackBus.isServiceRunning.value
         val locked = MusicPlaybackBus.isOverlayLocked.value
         val docked = MusicPlaybackBus.isOverlayDocked.value
+        val config = OverlaySettingsStore.get(this)
+        val permsReady = Settings.canDrawOverlays(this) && isNotificationListenerEnabled()
 
         val (dotColor, label, primaryText) = when {
+            !running && permsReady && config.autoStartOnYouTubeMusic ->
+                Triple(COLOR_GREEN, "Otomatik Hazır", "Önizleme & Yerleştir")
             !running -> Triple(COLOR_TEXT_MUTED, "Hazır", "Altyazıyı Başlat")
             docked -> Triple(COLOR_GOLD, "Kenarda Gizli", "Ortaya Çek")
             locked -> Triple(COLOR_GREEN, "Aktif · Sabit", "Düzenle")
-            else -> Triple(COLOR_AMBER, "Aktif · Düzenleme", "Sabitle")
+            else -> Triple(COLOR_AMBER, "Aktif · Açık", "Sabitle")
         }
 
         statusDot.background = circleDrawable(dotColor)
         statusText.text = label
+        statusSubtitle.visibility = if (!running && permsReady && config.autoStartOnYouTubeMusic) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         btnPrimary.text = primaryText
         btnStop.visibility = if (running) View.VISIBLE else View.GONE
         runningTip.visibility = if (running) View.VISIBLE else View.INVISIBLE
+        updateBatteryOptButton()
+    }
+
+    private fun updateBatteryOptButton() {
+        val pm = getSystemService(PowerManager::class.java)
+        val ignoring = pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+        btnBatteryOpt.visibility = if (ignoring) View.GONE else View.VISIBLE
     }
 
     private fun updatePermissionsCard() {

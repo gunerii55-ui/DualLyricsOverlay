@@ -36,6 +36,7 @@ import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CancellationException
@@ -54,6 +55,7 @@ class FloatingLyricsService : Service() {
 
     companion object {
         private const val TAG = "DualLyricsService"
+        const val ACTION_AUTO_START = "com.duallyrics.overlay.AUTO_START"
         const val ACTION_TOGGLE_LOCK = "com.duallyrics.overlay.TOGGLE_LOCK"
         const val ACTION_LOCK = "com.duallyrics.overlay.LOCK"
         const val ACTION_UNLOCK = "com.duallyrics.overlay.UNLOCK"
@@ -70,7 +72,10 @@ class FloatingLyricsService : Service() {
         private const val CHANNEL_ID = "duallyrics_overlay_channel"
         private const val NOTIF_ID = 1001
         private const val TRACK_FETCH_DEBOUNCE_MS = 150L
-        private const val NOT_FOUND_PINNED_VISIBLE_MS = 3500L
+        private const val NOT_FOUND_VISIBLE_MS = 3000L
+        private const val NOT_FOUND_RETRY_DELAY_MS = 8000L
+        private const val EDIT_CHROME_AUTO_HIDE_MS = 3500L
+        private const val IDLE_SHUTDOWN_MS = 25_000L
         private const val DEFAULT_OFFSET_Y_DP = 140f
         private const val DEFAULT_WIDTH_FRACTION = 0.82f
         private const val CORNER_HIT_ZONE_DP = 34f
@@ -99,6 +104,7 @@ class FloatingLyricsService : Service() {
     private lateinit var lyricsColumn: LinearLayout
     private lateinit var tvOriginal: HaloTextView
     private lateinit var tvTurkish: HaloTextView
+    private lateinit var tvNextLine: HaloTextView
     private lateinit var pinButton: FrameLayout
     private lateinit var pinIconView: ImageView
     private lateinit var editFrameDrawable: Drawable
@@ -113,6 +119,8 @@ class FloatingLyricsService : Service() {
     private var isMainViewAdded = false
 
     private var borderFadeAnimator: ValueAnimator? = null
+    private var editChromeHideJob: Job? = null
+    private var retryNotFoundJob: Job? = null
     private var velocityTracker: VelocityTracker? = null
 
     private var currentConfig: OverlayConfig = OverlayConfig()
@@ -124,10 +132,14 @@ class FloatingLyricsService : Service() {
     private var trackLyricsNotFound = false
     private var trackNotFoundAtElapsedMs: Long? = null
     private var retriedWithEnrichedMetadata = false
+    private var retriedNotFoundAfterDelay = false
     private var pendingFetchJob: Job? = null
     private var fetchJob: Job? = null
 
     private var isLocked = false
+    private var isEditChromeVisible = false
+    private var isManualPreview = false
+    private var isGestureActive = false
     private var isDocked = false
     private var dockSide: DockSide = DockSide.NONE
     private var activeResizeHandle: ResizeHandle = ResizeHandle.NONE
@@ -173,7 +185,9 @@ class FloatingLyricsService : Service() {
         dismissTarget = DismissTargetOverlay(this, windowManager)
 
         val screenW = getScreenWidthPx()
-        isLocked = prefs.getBoolean(KEY_OVERLAY_LOCKED, false)
+        // Default to pure borderless interactive mode on start (no handles, no ghost block) unless configured otherwise.
+        isLocked = false
+        isEditChromeVisible = false
         scaleFactor = prefs.getFloat(KEY_OVERLAY_SCALE, 1.0f)
             .coerceIn(OverlayGeometry.MIN_SCALE_FACTOR, OverlayGeometry.MAX_SCALE_FACTOR)
 
@@ -223,9 +237,42 @@ class FloatingLyricsService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_TOGGLE_LOCK -> setLocked(!isLocked)
-            ACTION_LOCK -> setLocked(true)
-            ACTION_UNLOCK -> setLocked(false)
+            ACTION_AUTO_START -> {
+                isManualPreview = false
+                if (isDocked) {
+                    undockOverlay(autoLockIfConfigured = false, forceLockState = currentConfig.ghostTouchThroughByDefault)
+                } else {
+                    setLocked(currentConfig.ghostTouchThroughByDefault, animate = false)
+                }
+                hideEditChrome(animate = false)
+            }
+            ACTION_TOGGLE_LOCK -> {
+                if (isLocked) {
+                    val playingNow = MusicPlaybackBus.state.value.let { it.isPlaying && it.track != null }
+                    isManualPreview = !playingNow
+                    setLocked(false, animate = true)
+                    showEditChrome(autoHide = !isManualPreview)
+                } else if (isEditChromeVisible) {
+                    isManualPreview = false
+                    hideEditChrome(animate = true)
+                    setLocked(true, animate = true)
+                } else {
+                    val playingNow = MusicPlaybackBus.state.value.let { it.isPlaying && it.track != null }
+                    isManualPreview = !playingNow
+                    showEditChrome(autoHide = !isManualPreview)
+                }
+            }
+            ACTION_LOCK -> {
+                isManualPreview = false
+                hideEditChrome(animate = true)
+                setLocked(true, animate = true)
+            }
+            ACTION_UNLOCK -> {
+                val playingNow = MusicPlaybackBus.state.value.let { it.isPlaying && it.track != null }
+                isManualPreview = !playingNow
+                setLocked(false, animate = true)
+                showEditChrome(autoHide = !isManualPreview)
+            }
             ACTION_DOCK_RIGHT -> {
                 if (!isDocked || dockSide != DockSide.RIGHT) {
                     dockToEdge(DockSide.RIGHT, animateFromCurrent = true)
@@ -237,7 +284,16 @@ class FloatingLyricsService : Service() {
                 }
             }
             ACTION_RESET_POSITION -> resetPosition()
-            ACTION_STOP -> stopSelf()
+            ACTION_STOP -> {
+                MusicPlaybackBus.markUserDismissed()
+                stopSelf()
+            }
+            null -> {
+                val playingNow = MusicPlaybackBus.state.value.let { it.isPlaying && it.track != null }
+                isManualPreview = !playingNow
+                setLocked(false, animate = false)
+                showEditChrome(autoHide = !isManualPreview)
+            }
         }
         return START_STICKY
     }
@@ -255,7 +311,7 @@ class FloatingLyricsService : Service() {
         if (activeResizeHandle == handle) return
         activeResizeHandle = handle
         editFrameDrawable = buildEditFrameDrawable(handle)
-        if (!isLocked) {
+        if (!isLocked && isEditChromeVisible) {
             editFrameDrawable.alpha = 255
             container.background = editFrameDrawable
         }
@@ -308,8 +364,24 @@ class FloatingLyricsService : Service() {
             }
         }
 
+        tvNextLine = HaloTextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (3 * density).toInt()
+            }
+        }
+
         lyricsColumn.addView(tvOriginal)
         lyricsColumn.addView(tvTurkish)
+        lyricsColumn.addView(tvNextLine)
 
         // Tiny top-center ✓ pin pill leaves all 4 corners 100% free for diagonal resizing
         val pinBtnSize = (24f * density).toInt()
@@ -338,7 +410,21 @@ class FloatingLyricsService : Service() {
             addView(pinIconView)
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                setLocked(true, animate = true)
+                val playingNow = MusicPlaybackBus.state.value.let { it.isPlaying && it.track != null }
+                if (playingNow) {
+                    isManualPreview = false
+                    hideEditChrome(animate = true)
+                    setLocked(true, animate = true)
+                } else {
+                    isManualPreview = false
+                    hideEditChrome(animate = true)
+                    Toast.makeText(
+                        this@FloatingLyricsService,
+                        "Hazır · YouTube Music çalınca görünecek",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    refreshRenderedState(force = true)
+                }
             }
         }
 
@@ -604,14 +690,21 @@ class FloatingLyricsService : Service() {
                     val minDim = minOf(container.width, container.height).coerceAtLeast(1)
                     val effectiveCorner = minOf(cornerHitZonePx, (minDim * 0.36f).toInt())
                     val effectiveEdge = minOf(edgeHitZonePx, (minDim * 0.24f).toInt())
-                    val handle = OverlayGeometry.hitTestResizeHandle(
-                        localX = event.x,
-                        localY = event.y,
-                        viewWidth = container.width,
-                        viewHeight = container.height,
-                        cornerZonePx = effectiveCorner,
-                        edgeZonePx = effectiveEdge
-                    )
+                    val handle = if (isEditChromeVisible) {
+                        OverlayGeometry.hitTestResizeHandle(
+                            localX = event.x,
+                            localY = event.y,
+                            viewWidth = container.width,
+                            viewHeight = container.height,
+                            cornerZonePx = effectiveCorner,
+                            edgeZonePx = effectiveEdge
+                        )
+                    } else {
+                        ResizeHandle.NONE
+                    }
+
+                    isGestureActive = true
+                    editChromeHideJob?.cancel()
 
                     touchMode = if (handle != ResizeHandle.NONE) {
                         setActiveResizeHandle(handle)
@@ -750,8 +843,10 @@ class FloatingLyricsService : Service() {
                             dismissTarget.hide()
                             recycleVelocityTracker()
                             touchMode = TouchMode.NONE
+                            isGestureActive = false
                             dragSlopCrossed = false
                             isInDismissZone = false
+                            MusicPlaybackBus.markUserDismissed()
                             stopSelf()
                             return@setOnTouchListener true
                         }
@@ -789,6 +884,14 @@ class FloatingLyricsService : Service() {
                                     .putInt(KEY_OVERLAY_HEIGHT, overlayHeightPx)
                                     .apply()
                             }
+                        } else {
+                            // Single tap on pure borderless lyrics toggles 8-way resize chrome (auto-fades in 3.5s)
+                            if (!isEditChromeVisible) {
+                                container.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                showEditChrome(autoHide = true)
+                            } else if (!isManualPreview) {
+                                hideEditChrome(animate = true)
+                            }
                         }
                     } else if (activeMode == TouchMode.RESIZE) {
                         savedBeforeDockX = layoutParams.x
@@ -804,8 +907,12 @@ class FloatingLyricsService : Service() {
 
                     recycleVelocityTracker()
                     touchMode = TouchMode.NONE
+                    isGestureActive = false
                     dragSlopCrossed = false
                     isInDismissZone = false
+                    if (isEditChromeVisible && !isManualPreview) {
+                        scheduleEditChromeAutoHide()
+                    }
                     true
                 }
 
@@ -815,8 +922,12 @@ class FloatingLyricsService : Service() {
                     restoreDraggedContainerVisuals()
                     recycleVelocityTracker()
                     touchMode = TouchMode.NONE
+                    isGestureActive = false
                     dragSlopCrossed = false
                     isInDismissZone = false
+                    if (isEditChromeVisible && !isManualPreview) {
+                        scheduleEditChromeAutoHide()
+                    }
                     true
                 }
 
@@ -912,6 +1023,7 @@ class FloatingLyricsService : Service() {
                     if (gestureHandled) return@setOnTouchListener true
                     if (isInDismissZone) {
                         dismissTarget.hide()
+                        MusicPlaybackBus.markUserDismissed()
                         stopSelf()
                         return@setOnTouchListener true
                     }
@@ -1143,6 +1255,7 @@ class FloatingLyricsService : Service() {
     private fun applyScaleTypography() {
         tvOriginal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f * scaleFactor)
         tvTurkish.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f * scaleFactor)
+        tvNextLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * scaleFactor)
         val lines = if (scaleFactor >= 1.25f) 3 else 2
         tvOriginal.maxLines = lines
         tvTurkish.maxLines = lines
@@ -1152,8 +1265,40 @@ class FloatingLyricsService : Service() {
         tvTurkish.setTextColor(parseColorSafe(config.translationColorHex, FRAME_ACCENT_HEX))
         tvOriginal.alpha = config.textOpacity * lastAlphaMult
         tvTurkish.alpha = config.textOpacity * lastAlphaMult
+        tvNextLine.alpha = config.textOpacity * 0.45f * lastAlphaMult
         tvOriginal.applyHaloStrength(config.haloStrength)
         tvTurkish.applyHaloStrength(config.haloStrength)
+        tvNextLine.applyHaloStrength(config.haloStrength)
+    }
+
+    private fun showEditChrome(autoHide: Boolean) {
+        if (isLocked || isDocked) return
+        isEditChromeVisible = true
+        editChromeHideJob?.cancel()
+        applyLockVisuals(animate = true)
+        updateContainerGestureExclusion()
+        if (autoHide) {
+            scheduleEditChromeAutoHide()
+        }
+    }
+
+    private fun hideEditChrome(animate: Boolean) {
+        editChromeHideJob?.cancel()
+        if (!isEditChromeVisible && activeResizeHandle == ResizeHandle.NONE) return
+        isEditChromeVisible = false
+        activeResizeHandle = ResizeHandle.NONE
+        applyLockVisuals(animate = animate)
+        updateContainerGestureExclusion()
+    }
+
+    private fun scheduleEditChromeAutoHide() {
+        editChromeHideJob?.cancel()
+        editChromeHideJob = scope.launch {
+            delay(EDIT_CHROME_AUTO_HIDE_MS)
+            if (isEditChromeVisible && !isGestureActive && !isManualPreview && !isLocked && !isDocked) {
+                hideEditChrome(animate = true)
+            }
+        }
     }
 
     private fun setLocked(locked: Boolean, animate: Boolean = true) {
@@ -1165,17 +1310,23 @@ class FloatingLyricsService : Service() {
         dismissTarget.hide()
         recycleVelocityTracker()
         activeResizeHandle = ResizeHandle.NONE
+        isGestureActive = false
 
         isLocked = locked
+        if (locked) {
+            editChromeHideJob?.cancel()
+            isEditChromeVisible = false
+        }
         prefs.edit().putBoolean(KEY_OVERLAY_LOCKED, locked).apply()
         MusicPlaybackBus.setOverlayLocked(locked)
 
         if (locked) {
+            overlayHiddenForPause = false
+            pausedSinceElapsedMs = null
             container.animate().cancel()
             container.scaleX = 1f
             container.scaleY = 1f
             container.alpha = 1f
-            // Keep "söz bulunamadı" visible briefly on pin instead of vanishing immediately
             if (trackLyricsNotFound) {
                 trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
             }
@@ -1203,7 +1354,8 @@ class FloatingLyricsService : Service() {
         activeResizeHandle = ResizeHandle.NONE
         editFrameDrawable = buildEditFrameDrawable(ResizeHandle.NONE)
 
-        if (isLocked) {
+        val showChrome = !isLocked && isEditChromeVisible
+        if (!showChrome) {
             pinButton.isClickable = false
             if (animate) {
                 pinButton.animate().cancel()
@@ -1211,7 +1363,7 @@ class FloatingLyricsService : Service() {
                     .alpha(0f)
                     .setDuration(160L)
                     .withEndAction {
-                        if (isLocked) pinButton.visibility = View.GONE
+                        if (isLocked || !isEditChromeVisible) pinButton.visibility = View.GONE
                     }
                     .start()
 
@@ -1224,7 +1376,7 @@ class FloatingLyricsService : Service() {
                         addUpdateListener { anim ->
                             val a = anim.animatedValue as Int
                             editFrameDrawable.alpha = a
-                            if (a == 0 && isLocked) {
+                            if (a == 0 && (isLocked || !isEditChromeVisible)) {
                                 container.setBackgroundColor(Color.TRANSPARENT)
                             }
                         }
@@ -1304,6 +1456,7 @@ class FloatingLyricsService : Service() {
                     if (currentTrackKey != null) {
                         pendingFetchJob?.cancel()
                         fetchJob?.cancel()
+                        retryNotFoundJob?.cancel()
                         currentTrackKey = null
                         lastFetchDurationMs = 0L
                         lastFetchMediaId = null
@@ -1312,12 +1465,14 @@ class FloatingLyricsService : Service() {
                         trackLyricsNotFound = false
                         trackNotFoundAtElapsedMs = null
                         retriedWithEnrichedMetadata = false
+                        retriedNotFoundAfterDelay = false
                         refreshRenderedState(force = true)
                     }
                     return@collect
                 }
 
                 if (track.cacheKey != currentTrackKey) {
+                    retryNotFoundJob?.cancel()
                     currentTrackKey = track.cacheKey
                     lastFetchDurationMs = 0L
                     lastFetchMediaId = null
@@ -1326,10 +1481,12 @@ class FloatingLyricsService : Service() {
                     trackLyricsNotFound = false
                     trackNotFoundAtElapsedMs = null
                     retriedWithEnrichedMetadata = false
+                    retriedNotFoundAfterDelay = false
                     pausedSinceElapsedMs = null
                     val wasHiddenForPause = overlayHiddenForPause
                     overlayHiddenForPause = false
                     if (!isDocked && wasHiddenForPause) {
+                        container.visibility = View.VISIBLE
                         container.animate().cancel()
                         container.scaleX = 1f
                         container.scaleY = 1f
@@ -1338,6 +1495,11 @@ class FloatingLyricsService : Service() {
                     scheduleTrackFetch(track)
                     refreshRenderedState(force = true)
                     return@collect
+                }
+
+                if (snap.isPlaying && isManualPreview) {
+                    isManualPreview = false
+                    if (isEditChromeVisible) scheduleEditChromeAutoHide()
                 }
 
                 val gainedDuration = lastFetchDurationMs <= 0L && track.durationMs > 0L
@@ -1389,7 +1551,7 @@ class FloatingLyricsService : Service() {
                         },
                         onTranslationReady = { translatedLines ->
                             launch(Dispatchers.Main) {
-                                if (currentTrackKey == expectedKey) {
+                                if (currentTrackKey == expectedKey && translatedLines.isNotEmpty()) {
                                     isFetchingLyrics = false
                                     currentLines = translatedLines
                                     refreshRenderedState(force = true)
@@ -1402,6 +1564,7 @@ class FloatingLyricsService : Service() {
                                     isFetchingLyrics = false
                                     trackLyricsNotFound = true
                                     trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
+                                    scheduleNotFoundRetry(latestTrack)
                                     refreshRenderedState(force = true)
                                 }
                             }
@@ -1422,6 +1585,22 @@ class FloatingLyricsService : Service() {
         }
     }
 
+    private fun scheduleNotFoundRetry(track: TrackInfo) {
+        if (retriedNotFoundAfterDelay) return
+        retriedNotFoundAfterDelay = true
+        val expectedKey = track.cacheKey
+        retryNotFoundJob?.cancel()
+        retryNotFoundJob = scope.launch {
+            delay(NOT_FOUND_RETRY_DELAY_MS)
+            val snap = MusicPlaybackBus.state.value
+            if (snap.isPlaying && currentTrackKey == expectedKey && trackLyricsNotFound && currentLines.isEmpty()) {
+                trackLyricsNotFound = false
+                trackNotFoundAtElapsedMs = null
+                scheduleTrackFetch(snap.track?.takeIf { it.cacheKey == expectedKey } ?: track)
+            }
+        }
+    }
+
     private fun startSyncTicker() {
         scope.launch {
             while (isActive) {
@@ -1434,39 +1613,70 @@ class FloatingLyricsService : Service() {
     private fun refreshRenderedState(force: Boolean) {
         val snap = MusicPlaybackBus.state.value
         val nowElapsed = SystemClock.elapsedRealtime()
+        val hasActiveMusic = snap.isPlaying && snap.track != null
 
-        // Respect autoHideOnPause (defaults to false in v2.1 so pausing keeps lyrics visible)
-        if (isLocked && !isDocked && currentConfig.autoHideOnPause) {
-            if (snap.isPlaying) {
-                pausedSinceElapsedMs = null
-                if (overlayHiddenForPause) {
-                    overlayHiddenForPause = false
-                    container.animate().cancel()
-                    container.animate().alpha(1f).setDuration(180L).start()
-                }
-            } else {
-                val startPause = pausedSinceElapsedMs ?: nowElapsed.also { pausedSinceElapsedMs = it }
-                val delayMs = currentConfig.pauseHideDelaySec * 1000L
-                if (!overlayHiddenForPause && nowElapsed - startPause >= delayMs) {
-                    overlayHiddenForPause = true
-                    container.animate().cancel()
-                    container.animate().alpha(0f).setDuration(250L).start()
-                }
-            }
-        } else if (!isDocked) {
+        // Strict music-driven visibility: hide completely on pause/stop, auto-shutdown when idle.
+        if (hasActiveMusic) {
             pausedSinceElapsedMs = null
             if (overlayHiddenForPause) {
                 overlayHiddenForPause = false
-                container.animate().cancel()
-                container.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).start()
+                if (!isDocked) {
+                    container.visibility = View.VISIBLE
+                    container.animate().cancel()
+                    container.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160L).start()
+                } else {
+                    dockTabView.visibility = View.VISIBLE
+                    dockTabView.animate().cancel()
+                    dockTabView.animate().alpha(1f).setDuration(160L).start()
+                }
+            }
+        } else if (!isManualPreview && !isGestureActive) {
+            val startPause = pausedSinceElapsedMs ?: nowElapsed.also { pausedSinceElapsedMs = it }
+            val idleMs = nowElapsed - startPause
+
+            if (currentConfig.autoHideOnPause) {
+                val hideDelayMs = currentConfig.pauseHideDelaySec * 1000L
+                if (!overlayHiddenForPause && idleMs >= hideDelayMs) {
+                    overlayHiddenForPause = true
+                    if (!isDocked) {
+                        container.animate().cancel()
+                        container.animate()
+                            .alpha(0f)
+                            .setDuration(180L)
+                            .withEndAction {
+                                if (overlayHiddenForPause && !isDocked) {
+                                    container.visibility = View.GONE
+                                }
+                            }
+                            .start()
+                    } else {
+                        dockTabView.animate().cancel()
+                        dockTabView.animate()
+                            .alpha(0f)
+                            .setDuration(180L)
+                            .withEndAction {
+                                if (overlayHiddenForPause && isDocked) {
+                                    dockTabView.visibility = View.GONE
+                                }
+                            }
+                            .start()
+                    }
+                }
+            }
+
+            if (idleMs >= IDLE_SHUTDOWN_MS) {
+                // Stop cleanly WITHOUT markUserDismissed so the next YouTube Music playback wakes us back up.
+                stopSelf()
+                return
             }
         }
 
         val track = snap.track
         var alphaMult = 1.0f
+        var nextLineText = ""
         val displayState = when {
             track == null -> {
-                if (!isLocked) {
+                if (isManualPreview || isEditChromeVisible) {
                     LyricSyncEngine.computeDisplayState(
                         line = LyricLine(0L, SAMPLE_EN, SAMPLE_TR),
                         scaleFactor = scaleFactor,
@@ -1474,13 +1684,7 @@ class FloatingLyricsService : Service() {
                         compactThreshold = OverlayGeometry.COMPACT_SCALE_THRESHOLD
                     )
                 } else {
-                    alphaMult = 0.65f
-                    LyricSyncEngine.DisplayState(
-                        showOriginal = true,
-                        originalText = "♪ Müzik bekleniyor…",
-                        showTurkish = false,
-                        turkishText = ""
-                    )
+                    LyricSyncEngine.EMPTY
                 }
             }
 
@@ -1488,9 +1692,9 @@ class FloatingLyricsService : Service() {
                 val titleLabel = track.title.ifBlank { track.artist.ifBlank { "Müzik çalıyor" } }
                 if (trackLyricsNotFound) {
                     val notFoundStart = trackNotFoundAtElapsedMs ?: nowElapsed
-                    val showPinnedNotFound = isLocked && (nowElapsed - notFoundStart < NOT_FOUND_PINNED_VISIBLE_MS)
-                    if (!isLocked || showPinnedNotFound) {
-                        alphaMult = if (isLocked) 0.72f else 0.85f
+                    val showNotFound = nowElapsed - notFoundStart < NOT_FOUND_VISIBLE_MS
+                    if (showNotFound || isEditChromeVisible) {
+                        alphaMult = 0.72f
                         LyricSyncEngine.DisplayState(
                             showOriginal = true,
                             originalText = "♪ $titleLabel · söz bulunamadı",
@@ -1501,13 +1705,12 @@ class FloatingLyricsService : Service() {
                         LyricSyncEngine.EMPTY
                     }
                 } else {
-                    // Fetching (never show fake SAMPLE_EN while a real song is playing!)
-                    alphaMult = if (isFetchingLyrics) 0.80f else 0.75f
+                    alphaMult = if (isFetchingLyrics) 0.65f else 0.70f
                     LyricSyncEngine.DisplayState(
                         showOriginal = true,
                         originalText = "♪ $titleLabel",
-                        showTurkish = true,
-                        turkishText = "Sözler yükleniyor…"
+                        showTurkish = false,
+                        turkishText = ""
                     )
                 }
             }
@@ -1522,7 +1725,7 @@ class FloatingLyricsService : Service() {
                 val idx = LyricSyncEngine.findActiveLineIndex(currentLines, livePos)
                 if (idx < 0) {
                     val titleLabel = track.title.ifBlank { track.artist.ifBlank { "Müzik çalıyor" } }
-                    alphaMult = 0.72f
+                    alphaMult = 0.68f
                     LyricSyncEngine.DisplayState(
                         showOriginal = true,
                         originalText = "♪ $titleLabel",
@@ -1530,6 +1733,15 @@ class FloatingLyricsService : Service() {
                         turkishText = ""
                     )
                 } else {
+                    if (currentConfig.showNextLinePreview) {
+                        for (j in (idx + 1) until currentLines.size) {
+                            val candidate = currentLines[j].original.trim()
+                            if (candidate.isNotEmpty()) {
+                                nextLineText = candidate
+                                break
+                            }
+                        }
+                    }
                     LyricSyncEngine.computeDisplayState(
                         line = currentLines[idx],
                         scaleFactor = scaleFactor,
@@ -1541,7 +1753,7 @@ class FloatingLyricsService : Service() {
         }
 
         val displayKey = "${displayState.showOriginal}|${displayState.originalText}|" +
-            "${displayState.showTurkish}|${displayState.turkishText}|$alphaMult"
+            "${displayState.showTurkish}|${displayState.turkishText}|$nextLineText|$alphaMult"
         if (!force && displayKey == lastDisplayKey) return
 
         val changedText = displayKey != lastDisplayKey
@@ -1550,6 +1762,7 @@ class FloatingLyricsService : Service() {
 
         applyDisplayState(
             state = displayState,
+            nextLineText = nextLineText,
             alphaMult = alphaMult,
             animate = changedText && !displayState.isEmpty && !overlayHiddenForPause && !isDocked
         )
@@ -1557,10 +1770,13 @@ class FloatingLyricsService : Service() {
 
     private fun applyDisplayState(
         state: LyricSyncEngine.DisplayState,
+        nextLineText: String,
         alphaMult: Float,
         animate: Boolean
     ) {
         val targetAlpha = currentConfig.textOpacity * alphaMult
+        val nextAlpha = currentConfig.textOpacity * 0.45f * alphaMult
+        val slidePx = 7f * density
 
         if (state.showOriginal) {
             tvOriginal.text = state.originalText
@@ -1576,25 +1792,58 @@ class FloatingLyricsService : Service() {
             tvTurkish.visibility = View.GONE
         }
 
+        if (nextLineText.isNotEmpty() && !state.isEmpty) {
+            tvNextLine.text = nextLineText
+            tvNextLine.visibility = View.VISIBLE
+        } else {
+            tvNextLine.visibility = View.GONE
+        }
+
         if (animate) {
             if (state.showOriginal) {
                 tvOriginal.animate().cancel()
+                tvOriginal.translationY = slidePx
                 tvOriginal.alpha = targetAlpha * 0.25f
-                tvOriginal.animate().alpha(targetAlpha).setDuration(140L).start()
+                tvOriginal.animate()
+                    .translationY(0f)
+                    .alpha(targetAlpha)
+                    .setDuration(170L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
             }
             if (state.showTurkish) {
                 tvTurkish.animate().cancel()
+                tvTurkish.translationY = slidePx
                 tvTurkish.alpha = targetAlpha * 0.25f
-                tvTurkish.animate().alpha(targetAlpha).setDuration(140L).start()
+                tvTurkish.animate()
+                    .translationY(0f)
+                    .alpha(targetAlpha)
+                    .setDuration(170L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+            if (nextLineText.isNotEmpty() && !state.isEmpty) {
+                tvNextLine.animate().cancel()
+                tvNextLine.alpha = nextAlpha * 0.2f
+                tvNextLine.animate()
+                    .alpha(nextAlpha)
+                    .setDuration(190L)
+                    .start()
             }
         } else {
             if (state.showOriginal) {
                 tvOriginal.animate().cancel()
+                tvOriginal.translationY = 0f
                 tvOriginal.alpha = targetAlpha
             }
             if (state.showTurkish) {
                 tvTurkish.animate().cancel()
+                tvTurkish.translationY = 0f
                 tvTurkish.alpha = targetAlpha
+            }
+            if (nextLineText.isNotEmpty() && !state.isEmpty) {
+                tvNextLine.animate().cancel()
+                tvNextLine.alpha = nextAlpha
             }
         }
     }
@@ -1704,6 +1953,8 @@ class FloatingLyricsService : Service() {
         scope.cancel()
         borderFadeAnimator?.cancel()
         borderFadeAnimator = null
+        editChromeHideJob?.cancel()
+        retryNotFoundJob?.cancel()
         recycleVelocityTracker()
         dismissTarget.destroy()
 

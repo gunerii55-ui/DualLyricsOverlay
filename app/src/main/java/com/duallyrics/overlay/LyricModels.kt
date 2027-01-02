@@ -21,5 +21,6 @@ data class PlaybackSnapshot(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
-    val updatedAtElapsedMs: Long = 0L
+    val updatedAtElapsedMs: Long = 0L,
+    val sourcePackage: String? = null
 )

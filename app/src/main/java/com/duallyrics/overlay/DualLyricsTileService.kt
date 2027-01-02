@@ -44,6 +44,7 @@ class DualLyricsTileService : TileService() {
         try {
             when {
                 !running -> {
+                    MusicPlaybackBus.clearUserDismissed()
                     val startIntent = Intent(this, FloatingLyricsService::class.java)
                     ContextCompat.startForegroundService(this, startIntent)
                     syncTileState(running = true, locked = false, docked = false)

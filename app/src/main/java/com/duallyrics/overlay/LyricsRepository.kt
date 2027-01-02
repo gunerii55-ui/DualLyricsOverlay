@@ -423,7 +423,7 @@ class LyricsRepository(private val context: Context) {
             Kurallar:
             1. ASLA kelime kelime (motomot) robot çevirisi yapma.
             2. Bir Türk'ün kulağına doğal, akıcı ve duygulu gelen, şarkının gerçek anlamını veren çeviriler üret.
-            3. Altyazı olarak rahat okunması için her satırı özlü ve temiz tut.
+            3. Altyazı olarak rahat okunması için her satırı özlü ve temiz tut (orijinal satırın yaklaşık 1.2 katını geçme).
             4. Zaten Türkçe olan satırları veya sadece müzik/vokal nidalarını olduğu gibi bırak.
             5. Sadece verilen indeksler için JSON dizisi döndür: [{"i": 0, "tr": "..."}, ...]
         """.trimIndent()
