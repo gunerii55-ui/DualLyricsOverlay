@@ -106,7 +106,7 @@ jobs:
             adb shell appops set com.duallyrics.overlay SYSTEM_ALERT_WINDOW allow
             adb shell pm grant com.duallyrics.overlay android.permission.POST_NOTIFICATIONS || true
             adb shell cmd notification allow_listener com.duallyrics.overlay/com.duallyrics.overlay.MusicNotificationListener || true
-            bash -c 'RC=0; gradle connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --stacktrace || RC=$?; mkdir -p android14-screenshots; adb shell "ls -la /sdcard/Android/data/com.duallyrics.overlay/files/ 2>/dev/null || true"; for f in screen_dual_overlay.png screen_home.png screen_settings.png; do adb pull "/sdcard/Android/data/com.duallyrics.overlay/files/$f" android14-screenshots/ || true; done; ls -la android14-screenshots/ || true; exit $RC'
+            bash -c 'RC=0; gradle connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --stacktrace || RC=$?; mkdir -p android14-screenshots; if [ "$RC" -ne 0 ]; then echo "=== LOGCAT DUMP ==="; adb logcat -d -t 400 -s DualLyrics:V DualLyricsRepo:V DualLyricsYtm:V DualLyricsService:V DualLyricsListener:V DualLyricsTest:V AndroidRuntime:E System.err:W | tee android14-screenshots/logcat.txt || true; fi; adb shell "ls -la /sdcard/Android/data/com.duallyrics.overlay/files/ 2>/dev/null || true"; for f in screen_dual_overlay.png screen_home.png screen_settings.png; do adb pull "/sdcard/Android/data/com.duallyrics.overlay/files/$f" android14-screenshots/ || true; done; ls -la android14-screenshots/ || true; exit $RC'
 
       - name: Upload Android 14 Test Reports
         if: always()

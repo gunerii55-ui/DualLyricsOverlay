@@ -154,6 +154,7 @@ class FloatingLyricsService : Service() {
     private var isFetchingLyrics = false
     private var lastFetchNeedTranslation = false
     private var isCurrentTrackSynced = true
+    @Volatile
     private var currentTrackSyncOffsetMs = 0L
     private var trackSyncOffsetUserModified = false
     private var audioManager: AudioManager? = null
@@ -311,15 +312,17 @@ class FloatingLyricsService : Service() {
             MusicPlaybackBus.setOverlayDocked(false)
         }
 
-        MusicPlaybackBus.setServiceRunning(true)
-        MusicPlaybackBus.setOverlayLocked(isLocked)
-        activeInstance = this
-
         applyConfigToViews(currentConfig)
         observeSettings()
         observePlayback()
         startSyncTicker()
-        MusicNotificationListener.requestSync(this)
+        if (sessionPollingEnabled) {
+            MusicNotificationListener.requestSync(this)
+        }
+
+        MusicPlaybackBus.setOverlayLocked(isLocked)
+        MusicPlaybackBus.setServiceRunning(true)
+        activeInstance = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

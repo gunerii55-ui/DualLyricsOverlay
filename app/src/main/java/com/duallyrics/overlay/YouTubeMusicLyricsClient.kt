@@ -172,22 +172,30 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
     }
 
     private suspend fun fetchLyricsBrowseId(videoId: String): String? {
+        // WEB_REMIX /next is ~20KB (~0.4s) vs ANDROID_MUSIC /next at ~3.1MB (slow/timeout-prone on emulators).
+        val webPayload = JSONObject().apply {
+            put("context", buildWebRemixContext())
+            put("videoId", videoId)
+        }
+        val webBody = executePost(NEXT_URL, webPayload.toString(), WEB_REMIX_HEADERS)
+        if (webBody != null) {
+            val webBrowseId = YouTubeTimedLyricsParser.extractLyricsBrowseId(webBody)
+            if (webBrowseId != null) return webBrowseId
+        }
+
         val amPayload = JSONObject().apply {
             put("context", buildAndroidMusicContext())
             put("videoId", videoId)
         }
         val amBody = executePost(NEXT_URL, amPayload.toString(), ANDROID_MUSIC_HEADERS)
-        if (amBody != null) {
-            val amBrowseId = YouTubeTimedLyricsParser.extractLyricsBrowseId(amBody)
-            if (amBrowseId != null) return amBrowseId
+        val amBrowseId = amBody?.let { YouTubeTimedLyricsParser.extractLyricsBrowseId(it) }
+        if (amBrowseId == null) {
+            Log.w(
+                TAG,
+                "No MPLYt browseId for videoId=$videoId (webLen=${webBody?.length ?: -1}, amLen=${amBody?.length ?: -1})"
+            )
         }
-
-        val webPayload = JSONObject().apply {
-            put("context", buildWebRemixContext())
-            put("videoId", videoId)
-        }
-        val webBody = executePost(NEXT_URL, webPayload.toString(), WEB_REMIX_HEADERS) ?: return null
-        return YouTubeTimedLyricsParser.extractLyricsBrowseId(webBody)
+        return amBrowseId
     }
 
     private suspend fun fetchBrowseLyrics(browseId: String): YtmLyricsResult? {
@@ -217,9 +225,17 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             return YtmLyricsResult(syncedLines = null, plainText = webPlain)
         }
 
-        return amPlainBackup?.takeIf { it.isNotBlank() }?.let {
+        val fallback = amPlainBackup?.takeIf { it.isNotBlank() }?.let {
             YtmLyricsResult(syncedLines = null, plainText = it)
         }
+        if (fallback == null) {
+            val amHasTimed = amBody?.contains("timedLyricsData") == true
+            Log.w(
+                TAG,
+                "No lyrics parsed for browseId=$browseId (amLen=${amBody?.length ?: -1}, amHasTimed=$amHasTimed, webLen=${webBody?.length ?: -1})"
+            )
+        }
+        return fallback
     }
 
     private fun buildWebRemixContext(): JSONObject {

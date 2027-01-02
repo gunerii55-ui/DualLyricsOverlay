@@ -331,6 +331,10 @@ class LyricsRepository(private val context: Context) {
         }
 
         if (resolvedLines == null) {
+            Log.w(
+                TAG,
+                "Lyrics not found for ${cleanTrack.cacheKey} (mediaId=${track.mediaId}, ytmPlain=${fetchOutcome.ytmPlain != null}, lrcPlain=${fetchOutcome.lrcPlain != null})"
+            )
             onNotFound()
             return@withContext
         }
