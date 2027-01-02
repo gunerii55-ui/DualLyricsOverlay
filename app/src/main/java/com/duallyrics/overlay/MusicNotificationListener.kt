@@ -18,20 +18,44 @@ class MusicNotificationListener : NotificationListenerService() {
 
     companion object {
         private const val TAG = "DualLyricsListener"
+        private const val REBIND_THROTTLE_MS = 5_000L
 
         @Volatile
         private var instance: MusicNotificationListener? = null
+
+        @Volatile
+        private var lastRebindAttemptElapsedMs: Long = 0L
+
+        internal fun isConnected(): Boolean = instance != null
 
         fun requestSync(context: Context) {
             val current = instance
             if (current != null) {
                 current.refreshActiveSessions()
             } else {
-                try {
-                    requestRebind(ComponentName(context, MusicNotificationListener::class.java))
-                } catch (e: Exception) {
-                    Log.w(TAG, "requestRebind failed", e)
-                }
+                requestRebindThrottled(context)
+            }
+        }
+
+        fun pollActiveSession(context: Context) {
+            val current = instance
+            if (current != null) {
+                current.refreshActiveSessions()
+            } else {
+                requestRebindThrottled(context)
+            }
+        }
+
+        private fun requestRebindThrottled(context: Context) {
+            val now = SystemClock.elapsedRealtime()
+            if (lastRebindAttemptElapsedMs > 0L && now - lastRebindAttemptElapsedMs < REBIND_THROTTLE_MS) {
+                return
+            }
+            lastRebindAttemptElapsedMs = now
+            try {
+                requestRebind(ComponentName(context, MusicNotificationListener::class.java))
+            } catch (e: Exception) {
+                Log.w(TAG, "requestRebind failed", e)
             }
         }
     }
@@ -158,11 +182,18 @@ class MusicNotificationListener : NotificationListenerService() {
         fun isPlaying(c: MediaController): Boolean =
             c.playbackState?.state == PlaybackState.STATE_PLAYING
 
+        fun isBuffering(c: MediaController): Boolean {
+            val st = c.playbackState?.state
+            return st == PlaybackState.STATE_BUFFERING || st == PlaybackState.STATE_CONNECTING
+        }
+
         fun hasTitle(c: MediaController): Boolean =
             extractRawTitle(c.metadata).isNotBlank()
 
         return candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) && isPlaying(it) }
             ?: candidates.firstOrNull { isPlaying(it) && hasTitle(it) }
+            ?: candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) && isBuffering(it) }
+            ?: candidates.firstOrNull { isBuffering(it) && hasTitle(it) }
             ?: candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) && hasTitle(it) }
             ?: candidates.firstOrNull { AutoSessionController.isYouTubeMusicPackage(it.packageName) }
             ?: candidates.firstOrNull { hasTitle(it) }
@@ -228,9 +259,9 @@ class MusicNotificationListener : NotificationListenerService() {
 
         val (cleanArtist, cleanTitle) = TrackMetadataCleaner.extractArtistTitle(rawTitle, rawArtist)
         val duration = (meta?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
-        val mediaId = meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
+        val mediaId = TrackMetadataCleaner.extractYouTubeVideoId(
+            meta?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+        )
         val track = TrackInfo(
             title = cleanTitle,
             artist = cleanArtist,
@@ -238,16 +269,19 @@ class MusicNotificationListener : NotificationListenerService() {
             mediaId = mediaId
         )
 
-        val playing = pb?.state == PlaybackState.STATE_PLAYING
+        val pbState = pb?.state ?: PlaybackState.STATE_NONE
+        val playing = pbState == PlaybackState.STATE_PLAYING
+        val buffering = pbState == PlaybackState.STATE_BUFFERING || pbState == PlaybackState.STATE_CONNECTING
         val pos = (pb?.position ?: 0L).coerceAtLeast(0L)
-        val speed = (pb?.playbackSpeed ?: 1.0f).takeIf { it > 0f } ?: 1.0f
-        val updatedAt = (pb?.lastPositionUpdateTime ?: 0L).takeIf { it > 0L }
-            ?: nowElapsed
+        val speed = (pb?.playbackSpeed ?: 1.0f).takeIf { it > 0.05f && it <= 4.0f } ?: 1.0f
+        val rawUpdatedAt = pb?.lastPositionUpdateTime ?: 0L
+        val updatedAt = if (rawUpdatedAt in 1L..nowElapsed) rawUpdatedAt else nowElapsed
 
         MusicPlaybackBus.updatePlayback(
             PlaybackSnapshot(
                 track = track,
                 isPlaying = playing,
+                isBuffering = buffering,
                 positionMs = pos,
                 playbackSpeed = speed,
                 updatedAtElapsedMs = updatedAt,

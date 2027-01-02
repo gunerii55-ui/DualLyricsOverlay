@@ -489,4 +489,181 @@ class LyricsCoreLogicTest {
         assertTrue(YouTubeTimedLyricsParser.extractVideoIds(searchJson, limit = 0).isEmpty())
         assertEquals("E7T5p2H_U_k", YouTubeTimedLyricsParser.extractVideoId(searchJson))
     }
+
+    @Test
+    fun metadataCleaner_extractYouTubeVideoIdHandlesRawAndUrls() {
+        assertEquals("TVgnjs_ttDg", TrackMetadataCleaner.extractYouTubeVideoId("TVgnjs_ttDg"))
+        assertEquals("TVgnjs_ttDg", TrackMetadataCleaner.extractYouTubeVideoId("  TVgnjs_ttDg  "))
+        assertEquals(
+            "TVgnjs_ttDg",
+            TrackMetadataCleaner.extractYouTubeVideoId("https://music.youtube.com/watch?v=TVgnjs_ttDg&list=RD")
+        )
+        assertEquals(
+            "esKJ8BbauGk",
+            TrackMetadataCleaner.extractYouTubeVideoId("https://youtu.be/esKJ8BbauGk?t=12")
+        )
+        assertEquals(
+            "bkNeUwXy3Qw",
+            TrackMetadataCleaner.extractYouTubeVideoId("youtube:video:bkNeUwXy3Qw")
+        )
+        assertNull(TrackMetadataCleaner.extractYouTubeVideoId("not-a-valid-id"))
+        assertNull(TrackMetadataCleaner.extractYouTubeVideoId(""))
+        assertNull(TrackMetadataCleaner.extractYouTubeVideoId(null))
+    }
+
+    @Test
+    fun metadataCleaner_titleMatchesChecksNormalizedEqualityAndRejectsMismatches() {
+        assertTrue(TrackMetadataCleaner.titleMatches("No Rush", "No Rush"))
+        assertTrue(TrackMetadataCleaner.titleMatches("No Rush", "no rush (feat. Gunna)"))
+        assertTrue(TrackMetadataCleaner.titleMatches("Senden Daha Güzel", "Senden Daha Guzel (Akustik)"))
+        assertTrue(TrackMetadataCleaner.titleMatches("Do I Wanna Know?", "Do I Wanna Know"))
+        assertFalse(TrackMetadataCleaner.titleMatches("No Rush", "Blinding Lights"))
+        assertFalse(TrackMetadataCleaner.titleMatches("No Rush", ""))
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_extractSearchCandidatesScoresArtistAndTitle() {
+        val searchJson = """
+            {
+              "contents": {
+                "items": [
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "U2R9XhmpPn0"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "No Rush"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song • Mzade • 2:16"}]}}}
+                      ]
+                    }
+                  },
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "wrongSongId"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "No Guidance (feat. Drake)"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Chris Brown • Indigo • 4:21"}]}}}
+                      ]
+                    }
+                  },
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "TVgnjs_ttDg"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "No Rush"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song • Chris Brown • 3:40"}]}}}
+                      ]
+                    }
+                  },
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "xxxxxxxxxxx"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Random Song"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Other Artist • 3:00"}]}}}
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val ranked = YouTubeTimedLyricsParser.extractSearchCandidates(
+            searchJson = searchJson,
+            expectedTitle = "No Rush",
+            expectedArtist = "Chris Brown",
+            limit = 5
+        )
+        assertEquals(listOf("TVgnjs_ttDg"), ranked)
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_extractSearchCandidatesSupportsDashSplitVideoTitlesAndRejectsAllMismatches() {
+        val dashJson = """
+            {
+              "contents": {
+                "items": [
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "M2-Hv02DnEM"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Wiz Khalifa - No Rush (AUDIO)"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Video • DatPiff • 366K views"}]}}}
+                      ]
+                    }
+                  },
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "U2R9XhmpPn0"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "No Rush"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song • Mzade • 2:16"}]}}}
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        assertEquals(
+            listOf("M2-Hv02DnEM"),
+            YouTubeTimedLyricsParser.extractSearchCandidates(
+                searchJson = dashJson,
+                expectedTitle = "No Rush",
+                expectedArtist = "Wiz Khalifa",
+                limit = 5
+            )
+        )
+
+        // All items mismatch -> MUST return emptyList (no blind regex fallback)
+        assertTrue(
+            YouTubeTimedLyricsParser.extractSearchCandidates(
+                searchJson = dashJson,
+                expectedTitle = "No Rush",
+                expectedArtist = "Ella Mai",
+                limit = 5
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_extractSearchCandidatesFallsBackToRegexWhenSchemaDiffers() {
+        val fallbackJson = """{"items":[{"videoId":"TVgnjs_ttDg"},{"videoId":"esKJ8BbauGk"}]}"""
+        val ranked = YouTubeTimedLyricsParser.extractSearchCandidates(
+            searchJson = fallbackJson,
+            expectedTitle = "No Rush",
+            expectedArtist = "Chris Brown",
+            limit = 3
+        )
+        assertEquals(listOf("TVgnjs_ttDg", "esKJ8BbauGk"), ranked)
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_parsePlainLyricsFromWebRemixShelf() {
+        val webRemixBrowseJson = """
+            {
+              "contents": {
+                "sectionListRenderer": {
+                  "contents": [
+                    {
+                      "musicDescriptionShelfRenderer": {
+                        "description": {
+                          "runs": [
+                            {"text": "First lyric line\nSecond lyric line\n\nThird lyric line"}
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+
+        assertEquals(
+            "First lyric line\nSecond lyric line\n\nThird lyric line",
+            YouTubeTimedLyricsParser.parsePlainLyrics(webRemixBrowseJson)
+        )
+    }
 }

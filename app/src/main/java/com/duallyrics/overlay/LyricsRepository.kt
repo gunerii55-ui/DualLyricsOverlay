@@ -5,7 +5,8 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -43,11 +44,16 @@ class LyricsRepository(private val context: Context) {
     }
 
     private val db = LyricsCacheDb(context)
-    private val http = OkHttpClient.Builder()
+    private val lyricsHttp = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
+    private val geminiHttp = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
-    private val ytmClient = YouTubeMusicLyricsClient(http)
+    private val ytmClient = YouTubeMusicLyricsClient(lyricsHttp)
 
     suspend fun loadTrackLyrics(
         track: TrackInfo,
@@ -81,31 +87,63 @@ class LyricsRepository(private val context: Context) {
             return@withContext
         }
 
-        // 2. Run Tier 1 (LRCLIB multi-candidate waterfall) & Tier 2 (YTM InnerTube) in parallel
-        val fetchOutcome = coroutineScope {
-            val lrcDeferred = async { fetchFromLrclib(candidates, cleanTrack.durationMs) }
-            val ytmDeferred = async { ytmClient.fetchLyrics(track) }
-
-            val lrc = lrcDeferred.await()
-            val lrcPlain = lrc.plainLyrics?.takeIf { it.isNotBlank() }
-
-            val lrcSynced = lrc.syncedLrc
-            if (!lrcSynced.isNullOrBlank()) {
-                val parsed = LrcParser.parse(lrcSynced)
-                if (parsed.any { it.original.isNotBlank() }) {
-                    ytmDeferred.cancel()
-                    return@coroutineScope FetchOutcome(parsed, lrcPlain, null)
+        // 2. True first-synced-wins parallel race: LRCLIB vs YTM InnerTube
+        val fetchOutcome = supervisorScope {
+            val lrcDeferred = async {
+                try {
+                    fetchFromLrclib(candidates, cleanTrack.durationMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "LRCLIB lookup failed", e)
+                    LrclibResult(null, null)
+                }
+            }
+            val ytmDeferred = async {
+                try {
+                    ytmClient.fetchLyrics(track)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "YTM lookup failed", e)
+                    null
                 }
             }
 
-            val ytm = ytmDeferred.await()
-            val ytmSynced = ytm?.syncedLines
-            if (ytmSynced != null && ytmSynced.any { it.original.isNotBlank() }) {
-                return@coroutineScope FetchOutcome(ytmSynced, lrcPlain, null)
+            var winnerSynced: List<LyricLine>? = null
+            var lrcPlain: String? = null
+            var ytmPlain: String? = null
+
+            val remaining = mutableSetOf("lrc", "ytm")
+            while (remaining.isNotEmpty() && winnerSynced == null) {
+                val (source, synced, plain) = select<Triple<String, List<LyricLine>?, String?>> {
+                    if ("lrc" in remaining) {
+                        lrcDeferred.onAwait { res ->
+                            val parsed = res.syncedLrc?.takeIf { it.isNotBlank() }
+                                ?.let { LrcParser.parse(it) }
+                                ?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
+                            Triple("lrc", parsed, res.plainLyrics?.takeIf { it.isNotBlank() })
+                        }
+                    }
+                    if ("ytm" in remaining) {
+                        ytmDeferred.onAwait { res ->
+                            val parsed = res?.syncedLines?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
+                            Triple("ytm", parsed, res?.plainText?.takeIf { it.isNotBlank() })
+                        }
+                    }
+                }
+                remaining.remove(source)
+                if (source == "lrc") lrcPlain = plain else ytmPlain = plain
+                if (synced != null) {
+                    winnerSynced = synced
+                }
             }
 
-            val ytmPlain = ytm?.plainText?.takeIf { it.isNotBlank() }
-            FetchOutcome(null, lrcPlain, ytmPlain)
+            if (winnerSynced != null) {
+                lrcDeferred.cancel()
+                ytmDeferred.cancel()
+            }
+            FetchOutcome(winnerSynced, lrcPlain, ytmPlain)
         }
 
         // 3. Tier 3: Graceful plain-lyrics paced fallback (prefer YTM plain, else LRCLIB plain)
@@ -174,8 +212,8 @@ class LyricsRepository(private val context: Context) {
             }
         }
 
-        // Pass 1: exact /api/get checks across candidates (fast path, ~200ms on hit)
-        for ((idx, candidate) in candidates.take(4).withIndex()) {
+        // Pass 1: fast /api/get checks across top 2 candidates only
+        for ((idx, candidate) in candidates.take(2).withIndex()) {
             val candArtist = candidate.first.trim()
             val candTitle = candidate.second.trim()
             if (candArtist.isEmpty() || candTitle.isEmpty()) continue
@@ -188,23 +226,10 @@ class LyricsRepository(private val context: Context) {
                 }
                 recordPlain(get1.plainLyrics, idx.toLong())
             }
-
-            val primaryArtist = TrackMetadataCleaner.primaryArtist(candArtist)
-            val strippedTitle = TrackMetadataCleaner.stripFeaturingAndEditions(candTitle)
-            if (primaryArtist.isNotEmpty() && strippedTitle.isNotEmpty()) {
-                val variantKey = "${primaryArtist.lowercase(Locale.ROOT)}|${strippedTitle.lowercase(Locale.ROOT)}"
-                if (seenGetKeys.add(variantKey)) {
-                    val get2 = fetchLrclibGet(primaryArtist, strippedTitle, durSec)
-                    if (!get2.syncedLrc.isNullOrBlank()) {
-                        return LrclibResult(get2.syncedLrc, backupPlain)
-                    }
-                    recordPlain(get2.plainLyrics, 10L + idx.toLong())
-                }
-            }
         }
 
-        // Pass 2: /api/search fallbacks across candidates
-        for ((idx, candidate) in candidates.take(3).withIndex()) {
+        // Pass 2: /api/search fallbacks with strict artist & title verification
+        for ((idx, candidate) in candidates.take(2).withIndex()) {
             val candArtist = candidate.first.trim()
             val candTitle = candidate.second.trim()
             val primaryArtist = TrackMetadataCleaner.primaryArtist(candArtist)
@@ -212,6 +237,8 @@ class LyricsRepository(private val context: Context) {
             val queryArtist = primaryArtist.ifEmpty { candArtist }
             val queryTitle = strippedTitle.ifEmpty { candTitle }
             val baseRank = 20L + idx * 10L
+            val filterArtist = primaryArtist.takeIf { it.isNotBlank() }
+            val filterTitle = queryTitle.takeIf { it.isNotBlank() }
 
             if (candArtist.isNotEmpty() && candTitle.isNotEmpty()) {
                 val artistEnc = URLEncoder.encode(candArtist, "UTF-8")
@@ -220,7 +247,7 @@ class LyricsRepository(private val context: Context) {
                 if (seenSearchUrls.add(url)) {
                     val body = executeGet(url)
                     if (body != null) {
-                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = filterArtist, filterTitle = filterTitle)
                         if (!cand.syncedLrc.isNullOrBlank()) {
                             return LrclibResult(cand.syncedLrc, backupPlain)
                         }
@@ -236,7 +263,7 @@ class LyricsRepository(private val context: Context) {
                 if (seenSearchUrls.add(url)) {
                     val body = executeGet(url)
                     if (body != null) {
-                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = null)
+                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = filterArtist, filterTitle = filterTitle)
                         if (!cand.syncedLrc.isNullOrBlank()) {
                             return LrclibResult(cand.syncedLrc, backupPlain)
                         }
@@ -251,7 +278,7 @@ class LyricsRepository(private val context: Context) {
                 if (seenSearchUrls.add(url)) {
                     val body = executeGet(url)
                     if (body != null) {
-                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = primaryArtist)
+                        val cand = pickBestLrclibCandidate(body, durSec, filterArtist = primaryArtist, filterTitle = filterTitle)
                         if (!cand.syncedLrc.isNullOrBlank()) {
                             return LrclibResult(cand.syncedLrc, backupPlain)
                         }
@@ -287,7 +314,8 @@ class LyricsRepository(private val context: Context) {
     private fun pickBestLrclibCandidate(
         jsonBody: String,
         targetDurSec: Long,
-        filterArtist: String?
+        filterArtist: String?,
+        filterTitle: String? = null
     ): LrclibResult {
         return try {
             val arr = JSONArray(jsonBody)
@@ -303,6 +331,12 @@ class LyricsRepository(private val context: Context) {
                 if (!filterArtist.isNullOrBlank()) {
                     val candArtist = obj.optString("artistName", "")
                     if (!TrackMetadataCleaner.artistMatches(filterArtist, candArtist)) {
+                        continue
+                    }
+                }
+                if (!filterTitle.isNullOrBlank()) {
+                    val candTitle = obj.optString("trackName", "")
+                    if (!TrackMetadataCleaner.titleMatches(filterTitle, candTitle)) {
                         continue
                     }
                 }
@@ -359,9 +393,9 @@ class LyricsRepository(private val context: Context) {
     private suspend fun executeGet(url: String): String? = suspendCancellableCoroutine { cont ->
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "DualLyricsOverlay/1.0 (Android)")
+            .header("User-Agent", "DualLyricsOverlay/2.3 (Android)")
             .build()
-        val call = http.newCall(req)
+        val call = lyricsHttp.newCall(req)
         cont.invokeOnCancellation {
             call.cancel()
         }
@@ -525,7 +559,7 @@ class LyricsRepository(private val context: Context) {
                 .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            http.newCall(req).execute().use { resp ->
+            geminiHttp.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     return if (resp.code == 404 || resp.code == 429 || resp.code == 503) {
                         GeminiCallResult.RetryNextModel(resp.code)

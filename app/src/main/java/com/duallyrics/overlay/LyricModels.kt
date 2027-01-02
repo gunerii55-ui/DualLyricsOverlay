@@ -19,6 +19,7 @@ data class TrackInfo(
 data class PlaybackSnapshot(
     val track: TrackInfo? = null,
     val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
     val updatedAtElapsedMs: Long = 0L,

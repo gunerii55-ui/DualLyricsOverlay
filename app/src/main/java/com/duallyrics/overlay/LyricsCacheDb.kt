@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
 
-class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.db", null, 2) {
+class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(

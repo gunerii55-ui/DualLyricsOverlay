@@ -94,6 +94,7 @@ object TrackMetadataCleaner {
         RegexOption.IGNORE_CASE
     )
     private val youtubeVideoIdRegex = Regex("""^[a-zA-Z0-9_-]{11}$""")
+    private val youtubeUrlVideoIdRegex = Regex("""(?:[?&]v=|youtu\.be/|youtube:video:)([a-zA-Z0-9_-]{11})""")
     private val combiningMarksRegex = Regex("""\p{M}+""")
     private val nonAlnumSpaceRegex = Regex("""[^a-z0-9\s]+""")
     private val nonAlnumRegex = Regex("""[^a-z0-9]+""")
@@ -174,6 +175,45 @@ object TrackMetadataCleaner {
 
     fun isValidYouTubeVideoId(raw: String?): Boolean {
         return raw != null && youtubeVideoIdRegex.matches(raw)
+    }
+
+    fun extractYouTubeVideoId(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (isValidYouTubeVideoId(trimmed)) return trimmed
+        return youtubeUrlVideoIdRegex.find(trimmed)?.groupValues?.get(1)
+    }
+
+    fun titleMatches(expectedTitle: String, candidateTitle: String): Boolean {
+        val expClean = stripAllParentheticals(stripFeaturingAndEditions(expectedTitle))
+        val candClean = stripAllParentheticals(stripFeaturingAndEditions(candidateTitle))
+        if (expClean.isBlank() || candClean.isBlank()) return false
+
+        val expFolded = foldAscii(expClean)
+        val candFolded = foldAscii(candClean)
+        val expCompact = nonAlnumRegex.replace(expFolded, "")
+        val candCompact = nonAlnumRegex.replace(candFolded, "")
+        if (expCompact.isEmpty() || candCompact.isEmpty()) return false
+        if (expCompact == candCompact) return true
+
+        val shorterLen = minOf(expCompact.length, candCompact.length)
+        if (shorterLen >= 3 && (expCompact.contains(candCompact) || candCompact.contains(expCompact))) {
+            return true
+        }
+
+        val expTokens = nonAlnumSpaceRegex.replace(expFolded, " ")
+            .trim()
+            .split(multiSpaceRegex)
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val candTokens = nonAlnumSpaceRegex.replace(candFolded, " ")
+            .trim()
+            .split(multiSpaceRegex)
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        if (expTokens.isEmpty() || candTokens.isEmpty()) return false
+        val overlap = expTokens.count { it in candTokens }
+        return overlap >= 1 && (overlap.toDouble() / expTokens.size.toDouble()) >= 0.6
     }
 
     private fun foldAscii(raw: String): String {
@@ -516,10 +556,17 @@ object PlainLyricsPacer {
 
 object YouTubeTimedLyricsParser {
 
+    data class YtmSearchCandidate(
+        val videoId: String,
+        val title: String,
+        val subtitle: String
+    )
+
     private val videoIdRegex = Regex(""""videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
     private val browseIdRegex = Regex(""""browseId"\s*:\s*"(MPLYt_[^"]+)"""")
     private val timedDataStartRegex = Regex(""""timedLyricsData"\s*:\s*\[""")
     private val descShelfStartRegex = Regex(""""musicDescriptionShelfRenderer"\s*:\s*\{""")
+    private val whitespaceSplitRegex = Regex("""\s+""")
     private const val INSTRUMENTAL_GAP_MS = 3500L
 
     fun extractVideoIds(searchJson: String, limit: Int = 3): List<String> {
@@ -530,6 +577,190 @@ object YouTubeTimedLyricsParser {
             if (seen.size >= limit) break
         }
         return seen.toList()
+    }
+
+    fun extractSearchCandidates(
+        searchJson: String,
+        expectedTitle: String,
+        expectedArtist: String,
+        limit: Int = 5
+    ): List<String> {
+        if (limit <= 0 || searchJson.isEmpty()) return emptyList()
+        val parsedItems = try {
+            val root = JSONObject(searchJson)
+            val collected = ArrayList<YtmSearchCandidate>(16)
+            collectSearchItems(root, collected)
+            collected
+        } catch (_: JSONException) {
+            emptyList()
+        }
+
+        if (parsedItems.isEmpty()) {
+            return extractVideoIds(searchJson, limit = limit)
+        }
+
+        val cleanExpArtist = TrackMetadataCleaner.cleanArtist(expectedArtist)
+
+        val scored = parsedItems.mapIndexed { idx, item ->
+            val sc = scoreSearchCandidate(expectedTitle, cleanExpArtist, item)
+            Triple(idx, item, sc)
+        }.sortedWith(compareByDescending<Triple<Int, YtmSearchCandidate, Int>> { it.third }.thenBy { it.first })
+
+        val seen = LinkedHashSet<String>(limit)
+        for ((_, item, score) in scored) {
+            if (score <= 0) continue
+            if (seen.add(item.videoId) && seen.size >= limit) break
+        }
+        return seen.toList()
+    }
+
+    private fun collectSearchItems(node: Any?, out: MutableList<YtmSearchCandidate>) {
+        when (node) {
+            is JSONObject -> {
+                val listItem = node.optJSONObject("musicResponsiveListItemRenderer")
+                if (listItem != null) {
+                    val vid = listItem.optJSONObject("playlistItemData")?.optString("videoId", "")
+                        ?.takeIf { TrackMetadataCleaner.isValidYouTubeVideoId(it) }
+                        ?: videoIdRegex.find(listItem.toString())?.groupValues?.get(1)
+                    if (vid != null) {
+                        val flex = listItem.optJSONArray("flexColumns")
+                        val title = extractFlexColumnText(flex, 0)
+                        val subtitle = extractFlexColumnText(flex, 1)
+                        out.add(YtmSearchCandidate(vid, title, subtitle))
+                    }
+                }
+                val cardShelf = node.optJSONObject("musicCardShelfRenderer")
+                if (cardShelf != null) {
+                    val vid = cardShelf.optJSONObject("title")
+                        ?.let { videoIdRegex.find(it.toString())?.groupValues?.get(1) }
+                        ?: videoIdRegex.find(cardShelf.optJSONObject("onTap")?.toString().orEmpty())?.groupValues?.get(1)
+                    if (vid != null) {
+                        val title = extractRunsText(cardShelf.optJSONObject("title"))
+                        val subtitle = extractRunsText(cardShelf.optJSONObject("subtitle"))
+                        out.add(YtmSearchCandidate(vid, title, subtitle))
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (key != "musicResponsiveListItemRenderer" && key != "musicCardShelfRenderer") {
+                        collectSearchItems(node.opt(key), out)
+                    }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectSearchItems(node.opt(i), out)
+                }
+            }
+        }
+    }
+
+    private fun extractFlexColumnText(flexColumns: JSONArray?, index: Int): String {
+        if (flexColumns == null || index !in 0 until flexColumns.length()) return ""
+        val col = flexColumns.optJSONObject(index)?.optJSONObject("musicResponsiveListItemFlexColumnRenderer")
+            ?: return ""
+        return extractRunsText(col.optJSONObject("text"))
+    }
+
+    private fun extractRunsText(obj: JSONObject?): String {
+        val runs = obj?.optJSONArray("runs") ?: return ""
+        val sb = StringBuilder()
+        for (i in 0 until runs.length()) {
+            sb.append(runs.optJSONObject(i)?.optString("text", "").orEmpty())
+        }
+        return sb.toString().trim()
+    }
+
+    private fun scoreSearchCandidate(
+        expectedTitle: String,
+        expectedArtist: String,
+        item: YtmSearchCandidate
+    ): Int {
+        fun normalize(raw: String): String {
+            val pre = raw.replace('ı', 'i').replace('İ', 'i')
+            val dec = Normalizer.normalize(pre, Normalizer.Form.NFD)
+            return dec.replace(Regex("""\p{M}+"""), "")
+                .lowercase(Locale.ROOT)
+                .replace(Regex("""[^a-z0-9\s]+"""), " ")
+                .trim()
+        }
+
+        val et = normalize(TrackMetadataCleaner.stripAllParentheticals(TrackMetadataCleaner.stripFeaturingAndEditions(expectedTitle)))
+        val cleanedItemTitle = TrackMetadataCleaner.cleanTitle(item.title)
+        val it = normalize(TrackMetadataCleaner.stripAllParentheticals(TrackMetadataCleaner.stripFeaturingAndEditions(cleanedItemTitle)))
+        val isub = normalize(item.subtitle)
+        val ea = normalize(expectedArtist)
+
+        val titleParts = cleanedItemTitle.split(Regex("""\s+[-–—]\s+"""), limit = 2)
+        val hasDashParts = titleParts.size == 2
+        val partLeft = if (hasDashParts) titleParts[0].trim() else ""
+        val partRight = if (hasDashParts) titleParts[1].trim() else ""
+        val partLeftNorm = if (hasDashParts) normalize(TrackMetadataCleaner.stripAllParentheticals(TrackMetadataCleaner.stripFeaturingAndEditions(partLeft))) else ""
+        val partRightNorm = if (hasDashParts) normalize(TrackMetadataCleaner.stripAllParentheticals(TrackMetadataCleaner.stripFeaturingAndEditions(partRight))) else ""
+
+        // Gate 1: title MUST match (never let artist or "Song •" bonus rescue a wrong song!)
+        val exactTitleMatch = et.isNotEmpty() && (
+            it == et ||
+                (hasDashParts && (partLeftNorm == et || partRightNorm == et))
+            )
+        val partialTitleMatch = et.isNotEmpty() && (
+            TrackMetadataCleaner.titleMatches(expectedTitle, item.title) ||
+                (hasDashParts && (
+                    TrackMetadataCleaner.titleMatches(expectedTitle, partLeft) ||
+                        TrackMetadataCleaner.titleMatches(expectedTitle, partRight)
+                    ))
+            )
+        val titleOk = et.isEmpty() || exactTitleMatch || partialTitleMatch
+        if (!titleOk) return Int.MIN_VALUE
+
+        // Gate 2: when expectedArtist is present, artist MUST match (never let exact title rescue a wrong artist!)
+        var artistScore = 0
+        if (ea.isNotEmpty()) {
+            val primaryExp = TrackMetadataCleaner.primaryArtist(expectedArtist)
+            val subtitleArtistSegment = item.subtitle.split('•', '·')
+                .map { it.trim() }
+                .firstOrNull { seg ->
+                    seg.isNotEmpty() &&
+                        !seg.equals("Song", ignoreCase = true) &&
+                        !seg.equals("Video", ignoreCase = true) &&
+                        !seg.equals("EP", ignoreCase = true) &&
+                        !seg.equals("Single", ignoreCase = true)
+                }.orEmpty()
+            val exactArtistMatch = TrackMetadataCleaner.artistMatches(expectedArtist, subtitleArtistSegment) ||
+                TrackMetadataCleaner.artistMatches(primaryExp, item.subtitle) ||
+                TrackMetadataCleaner.artistMatches(primaryExp, item.title) ||
+                (hasDashParts && (
+                    TrackMetadataCleaner.artistMatches(primaryExp, partLeft) ||
+                        TrackMetadataCleaner.artistMatches(primaryExp, partRight)
+                    ))
+
+            if (exactArtistMatch) {
+                artistScore = 80
+            } else {
+                val eaTokens = ea.split(whitespaceSplitRegex).filter { it.length >= 2 }.toSet()
+                val hayTokens = (isub.split(whitespaceSplitRegex) + it.split(whitespaceSplitRegex))
+                    .filter { it.isNotEmpty() }.toSet()
+                val matchedTokens = eaTokens.filter { t -> t in hayTokens }
+                val matchedCharLen = matchedTokens.sumOf { it.length }
+                val strongTokenMatch = eaTokens.isNotEmpty() &&
+                    matchedTokens.size >= maxOf(1, (eaTokens.size + 1) / 2) &&
+                    matchedCharLen >= 3
+                if (strongTokenMatch) {
+                    artistScore = 45
+                } else {
+                    return Int.MIN_VALUE
+                }
+            }
+        }
+
+        val titleScore = when {
+            exactTitleMatch -> 100
+            partialTitleMatch -> 60
+            else -> 20
+        }
+        val officialBonus = if (item.subtitle.startsWith("Song", ignoreCase = true) || item.subtitle.contains('•')) 15 else 0
+        return titleScore + artistScore + officialBonus
     }
 
     fun extractVideoId(searchJson: String): String? {

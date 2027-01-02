@@ -27,17 +27,19 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         private const val NEXT_URL = "https://music.youtube.com/youtubei/v1/next?prettyPrint=false"
         private const val BROWSE_URL = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false"
 
-        private const val WEB_REMIX_VERSION = "1.20250101.01.00"
+        private const val WEB_REMIX_VERSION = "1.20260401.01.00"
         private const val ANDROID_MUSIC_VERSION = "7.29.52"
         private const val ANDROID_SDK_VERSION = 34
         private const val SONGS_FILTER_PARAMS = "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D"
-        private const val MAX_VIDEO_ID_CANDIDATES = 3
+        private const val MAX_VIDEO_ID_CANDIDATES = 5
 
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private val WEB_REMIX_HEADERS = mapOf(
             "Origin" to "https://music.youtube.com",
             "Referer" to "https://music.youtube.com/",
+            "Cookie" to "SOCS=CAI",
+            "Accept-Language" to "en-US,en;q=0.9,tr;q=0.8",
             "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         )
 
@@ -49,7 +51,7 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
     }
 
     suspend fun fetchLyrics(track: TrackInfo): YtmLyricsResult? {
-        val directVideoId = track.mediaId?.takeIf { TrackMetadataCleaner.isValidYouTubeVideoId(it) }
+        val directVideoId = TrackMetadataCleaner.extractYouTubeVideoId(track.mediaId)
         val checkedVideoIds = LinkedHashSet<String>(MAX_VIDEO_ID_CANDIDATES)
         var backupPlain: String? = null
 
@@ -93,21 +95,34 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         candidates: List<Pair<String, String>>,
         limit: Int = MAX_VIDEO_ID_CANDIDATES
     ): List<String> {
+        val collected = LinkedHashSet<String>(limit)
         for (candidate in candidates.take(2)) {
-            val query = "${candidate.first} ${candidate.second}".trim()
+            val candArtist = candidate.first.trim()
+            val candTitle = candidate.second.trim()
+            val query = "$candArtist $candTitle".trim()
             if (query.isEmpty()) continue
 
-            val filteredIds = executeSearch(query, useSongsFilter = true, limit = limit)
-            if (filteredIds.isNotEmpty()) return filteredIds
+            val filteredIds = executeSearch(query, candTitle, candArtist, useSongsFilter = true, limit = limit)
+            for (id in filteredIds) {
+                collected.add(id)
+                if (collected.size >= limit) return collected.toList()
+            }
 
-            val unfilteredIds = executeSearch(query, useSongsFilter = false, limit = limit)
-            if (unfilteredIds.isNotEmpty()) return unfilteredIds
+            if (collected.size < limit) {
+                val unfilteredIds = executeSearch(query, candTitle, candArtist, useSongsFilter = false, limit = limit)
+                for (id in unfilteredIds) {
+                    collected.add(id)
+                    if (collected.size >= limit) return collected.toList()
+                }
+            }
         }
-        return emptyList()
+        return collected.toList()
     }
 
     private suspend fun executeSearch(
         query: String,
+        expectedTitle: String,
+        expectedArtist: String,
         useSongsFilter: Boolean,
         limit: Int
     ): List<String> {
@@ -119,33 +134,59 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             }
         }
         val body = executePost(SEARCH_URL, payload.toString(), WEB_REMIX_HEADERS) ?: return emptyList()
-        return YouTubeTimedLyricsParser.extractVideoIds(body, limit = limit)
+        return YouTubeTimedLyricsParser.extractSearchCandidates(
+            searchJson = body,
+            expectedTitle = expectedTitle,
+            expectedArtist = expectedArtist,
+            limit = limit
+        )
     }
 
     private suspend fun fetchLyricsBrowseId(videoId: String): String? {
-        val payload = JSONObject().apply {
+        val amPayload = JSONObject().apply {
             put("context", buildAndroidMusicContext())
             put("videoId", videoId)
         }
-        val body = executePost(NEXT_URL, payload.toString(), ANDROID_MUSIC_HEADERS) ?: return null
-        return YouTubeTimedLyricsParser.extractLyricsBrowseId(body)
+        val amBody = executePost(NEXT_URL, amPayload.toString(), ANDROID_MUSIC_HEADERS)
+        if (amBody != null) {
+            val amBrowseId = YouTubeTimedLyricsParser.extractLyricsBrowseId(amBody)
+            if (amBrowseId != null) return amBrowseId
+        }
+
+        val webPayload = JSONObject().apply {
+            put("context", buildWebRemixContext())
+            put("videoId", videoId)
+        }
+        val webBody = executePost(NEXT_URL, webPayload.toString(), WEB_REMIX_HEADERS) ?: return null
+        return YouTubeTimedLyricsParser.extractLyricsBrowseId(webBody)
     }
 
     private suspend fun fetchBrowseLyrics(browseId: String): YtmLyricsResult? {
-        val payload = JSONObject().apply {
+        val amPayload = JSONObject().apply {
             put("context", buildAndroidMusicContext())
             put("browseId", browseId)
         }
-        val body = executePost(BROWSE_URL, payload.toString(), ANDROID_MUSIC_HEADERS) ?: return null
-
-        val timedLines = YouTubeTimedLyricsParser.parseTimedLyrics(body)
-        if (timedLines.any { it.original.isNotBlank() }) {
-            return YtmLyricsResult(syncedLines = timedLines, plainText = null)
+        val amBody = executePost(BROWSE_URL, amPayload.toString(), ANDROID_MUSIC_HEADERS)
+        if (amBody != null) {
+            val timedLines = YouTubeTimedLyricsParser.parseTimedLyrics(amBody)
+            if (timedLines.any { it.original.isNotBlank() }) {
+                return YtmLyricsResult(syncedLines = timedLines, plainText = null)
+            }
+            val amPlain = YouTubeTimedLyricsParser.parsePlainLyrics(amBody)
+            if (!amPlain.isNullOrBlank()) {
+                return YtmLyricsResult(syncedLines = null, plainText = amPlain)
+            }
         }
 
-        val plainText = YouTubeTimedLyricsParser.parsePlainLyrics(body)
-        if (!plainText.isNullOrBlank()) {
-            return YtmLyricsResult(syncedLines = null, plainText = plainText)
+        // Fallback: WEB_REMIX /browse returns musicDescriptionShelfRenderer for plain/unsynced YTM lyrics
+        val webPayload = JSONObject().apply {
+            put("context", buildWebRemixContext())
+            put("browseId", browseId)
+        }
+        val webBody = executePost(BROWSE_URL, webPayload.toString(), WEB_REMIX_HEADERS) ?: return null
+        val webPlain = YouTubeTimedLyricsParser.parsePlainLyrics(webBody)
+        if (!webPlain.isNullOrBlank()) {
+            return YtmLyricsResult(syncedLines = null, plainText = webPlain)
         }
 
         return null

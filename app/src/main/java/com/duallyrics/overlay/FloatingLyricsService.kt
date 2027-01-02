@@ -75,8 +75,15 @@ class FloatingLyricsService : Service() {
         private const val NOT_FOUND_VISIBLE_MS = 3000L
         private const val NOT_FOUND_RETRY_DELAY_MS = 8000L
         private const val EDIT_CHROME_AUTO_HIDE_MS = 3500L
-        private const val IDLE_SHUTDOWN_MS = 25_000L
+        private const val SESSION_GONE_SHUTDOWN_MS = 15 * 60_000L
+        private const val POLL_SESSION_EVERY_TICKS = 5
         private const val DEFAULT_OFFSET_Y_DP = 140f
+
+        @Volatile
+        internal var activeInstance: FloatingLyricsService? = null
+
+        @Volatile
+        internal var sessionPollingEnabled: Boolean = true
         private const val DEFAULT_WIDTH_FRACTION = 0.82f
         private const val CORNER_HIT_ZONE_DP = 34f
         private const val EDGE_HIT_ZONE_DP = 26f
@@ -151,7 +158,40 @@ class FloatingLyricsService : Service() {
     private var lastDisplayKey: String? = null
     private var lastAlphaMult = 1.0f
     private var pausedSinceElapsedMs: Long? = null
+    private var sessionGoneSinceElapsedMs: Long? = null
     private var overlayHiddenForPause = false
+    private var lastObservedPlaying = false
+    private var lastObservedPositionMs = -1L
+    private var pollTickCounter = 0
+
+    internal fun isContainerVisibleForTest(): Boolean =
+        ::container.isInitialized && container.visibility == View.VISIBLE && container.isAttachedToWindow
+
+    internal fun isOverlayHiddenForPauseForTest(): Boolean = overlayHiddenForPause
+
+    internal fun getContainerAlphaForTest(): Float =
+        if (::container.isInitialized) container.alpha else 0f
+
+    internal fun getWindowAlphaForTest(): Float =
+        if (::layoutParams.isInitialized) layoutParams.alpha else 0f
+
+    internal fun getWindowFlagsForTest(): Int =
+        if (::layoutParams.isInitialized) layoutParams.flags else 0
+
+    internal fun getDisplayedOriginalForTest(): String =
+        if (::tvOriginal.isInitialized && tvOriginal.visibility == View.VISIBLE) tvOriginal.text?.toString().orEmpty() else ""
+
+    internal fun getDisplayedTurkishForTest(): String =
+        if (::tvTurkish.isInitialized && tvTurkish.visibility == View.VISIBLE) tvTurkish.text?.toString().orEmpty() else ""
+
+    internal fun isDockedForTest(): Boolean = isDocked
+
+    internal fun isDockTabVisibleForTest(): Boolean =
+        ::dockTabView.isInitialized && dockTabView.visibility == View.VISIBLE && dockTabView.isAttachedToWindow
+
+    internal fun getCurrentTrackKeyForTest(): String? = currentTrackKey
+
+    internal fun getCurrentLinesCountForTest(): Int = currentLines.size
 
     private val density: Float
         get() = resources.displayMetrics.density
@@ -227,6 +267,7 @@ class FloatingLyricsService : Service() {
 
         MusicPlaybackBus.setServiceRunning(true)
         MusicPlaybackBus.setOverlayLocked(isLocked)
+        activeInstance = this
 
         applyConfigToViews(currentConfig)
         observeSettings()
@@ -1127,11 +1168,15 @@ class FloatingLyricsService : Service() {
             safeUpdateDockLayout()
         }
 
+        dockTabView.animate().setListener(null)
         dockTabView.animate().cancel()
         dockTabView.visibility = View.VISIBLE
         dockTabView.scaleX = 1.0f
         dockTabView.scaleY = 1.0f
         dockTabView.alpha = 1.0f
+        dockParams.flags = computeWindowFlags(locked = false)
+        dockParams.alpha = 1.0f
+        safeUpdateDockLayout()
 
         val slideDir = if (side == DockSide.RIGHT) 1f else -1f
         if (animateFromCurrent) {
@@ -1142,6 +1187,7 @@ class FloatingLyricsService : Service() {
                 .setInterpolator(OvershootInterpolator(1.05f))
                 .start()
 
+            container.animate().setListener(null)
             container.animate().cancel()
             container.animate()
                 .translationX(slideDir * getScreenWidthPx() * 0.35f)
@@ -1152,7 +1198,10 @@ class FloatingLyricsService : Service() {
                 .setInterpolator(DecelerateInterpolator())
                 .withEndAction {
                     if (isDocked) {
-                        container.visibility = View.GONE
+                        container.visibility = View.INVISIBLE
+                        layoutParams.flags = computeWindowFlags(locked = true)
+                        layoutParams.alpha = 0f
+                        safeUpdateContainerLayout()
                         container.translationX = 0f
                         container.scaleX = 1f
                         container.scaleY = 1f
@@ -1162,8 +1211,12 @@ class FloatingLyricsService : Service() {
                 .start()
         } else {
             dockTabView.translationX = 0f
+            container.animate().setListener(null)
             container.animate().cancel()
-            container.visibility = View.GONE
+            container.visibility = View.INVISIBLE
+            layoutParams.flags = computeWindowFlags(locked = true)
+            layoutParams.alpha = 0f
+            safeUpdateContainerLayout()
             container.translationX = 0f
             container.scaleX = 1f
             container.scaleY = 1f
@@ -1186,6 +1239,7 @@ class FloatingLyricsService : Service() {
         prefs.edit().putString(KEY_OVERLAY_DOCKED_SIDE, DockSide.NONE.name).apply()
 
         val slideDir = if (exitingSide == DockSide.LEFT) -1f else 1f
+        dockTabView.animate().setListener(null)
         dockTabView.animate().cancel()
         dockTabView.animate()
             .translationX(slideDir * dockTabWidthPx)
@@ -1194,7 +1248,10 @@ class FloatingLyricsService : Service() {
             .setInterpolator(DecelerateInterpolator())
             .withEndAction {
                 if (!isDocked) {
-                    dockTabView.visibility = View.GONE
+                    dockTabView.visibility = View.INVISIBLE
+                    dockParams.flags = computeWindowFlags(locked = true)
+                    dockParams.alpha = 0f
+                    safeUpdateDockLayout()
                     dockTabView.translationX = 0f
                     dockTabView.alpha = 1f
                 }
@@ -1209,13 +1266,18 @@ class FloatingLyricsService : Service() {
         val targetLocked = forceLockState ?: (autoLockIfConfigured && currentConfig.autoLockOnUndock)
         setLocked(targetLocked, animate = false)
 
+        container.animate().setListener(null)
         container.animate().cancel()
+        layoutParams.alpha = 1.0f
+        layoutParams.flags = computeWindowFlags(targetLocked)
         container.visibility = View.VISIBLE
         container.translationX = 0f
         container.scaleX = 0.85f
         container.scaleY = 0.85f
         container.alpha = 0f
         safeUpdateContainerLayout()
+        container.requestLayout()
+        container.invalidate()
 
         container.animate()
             .scaleX(1.0f)
@@ -1223,10 +1285,16 @@ class FloatingLyricsService : Service() {
             .alpha(1.0f)
             .setDuration(190L)
             .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (!overlayHiddenForPause && !isDocked) {
+                    container.alpha = 1.0f
+                }
+            }
             .start()
 
         updateDockGestureExclusion()
         updateContainerGestureExclusion()
+        lastDisplayKey = null
         refreshRenderedState(force = true)
         updateNotification()
     }
@@ -1320,31 +1388,138 @@ class FloatingLyricsService : Service() {
         prefs.edit().putBoolean(KEY_OVERLAY_LOCKED, locked).apply()
         MusicPlaybackBus.setOverlayLocked(locked)
 
-        if (locked) {
-            overlayHiddenForPause = false
-            pausedSinceElapsedMs = null
-            container.animate().cancel()
-            container.scaleX = 1f
-            container.scaleY = 1f
-            container.alpha = 1f
-            if (trackLyricsNotFound) {
-                trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
-            }
-        } else {
-            overlayHiddenForPause = false
-            pausedSinceElapsedMs = null
-            container.animate().cancel()
-            container.scaleX = 1f
-            container.scaleY = 1f
-            container.alpha = 1f
+        overlayHiddenForPause = false
+        pausedSinceElapsedMs = null
+        container.animate().setListener(null)
+        container.animate().cancel()
+        container.scaleX = 1f
+        container.scaleY = 1f
+        container.translationX = 0f
+        container.alpha = 1f
+        container.visibility = if (isDocked) View.INVISIBLE else View.VISIBLE
+        if (locked && trackLyricsNotFound) {
+            trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
         }
 
         applyLockVisuals(animate = animate)
         layoutParams.flags = computeWindowFlags(locked)
+        layoutParams.alpha = if (isDocked) 0f else 1f
         safeUpdateContainerLayout()
+        if (!isDocked) {
+            container.requestLayout()
+            container.invalidate()
+        }
         updateContainerGestureExclusion()
+        lastDisplayKey = null
         refreshRenderedState(force = true)
         updateNotification()
+    }
+
+    private fun setOverlayPauseHidden(hidden: Boolean, animate: Boolean) {
+        if (hidden) {
+            overlayHiddenForPause = true
+            if (!isDocked) {
+                // Immediately drop touchability so a fading/hidden overlay never steals taps.
+                layoutParams.flags = computeWindowFlags(locked = true)
+                safeUpdateContainerLayout()
+                container.animate().setListener(null)
+                container.animate().cancel()
+                if (animate) {
+                    container.animate()
+                        .alpha(0f)
+                        .setDuration(150L)
+                        .withEndAction {
+                            if (overlayHiddenForPause && !isDocked) {
+                                container.visibility = View.INVISIBLE
+                                container.alpha = 0f
+                                layoutParams.alpha = 0f
+                                safeUpdateContainerLayout()
+                            }
+                        }
+                        .start()
+                } else {
+                    container.alpha = 0f
+                    container.visibility = View.INVISIBLE
+                    layoutParams.alpha = 0f
+                    safeUpdateContainerLayout()
+                }
+            } else {
+                dockTabView.animate().setListener(null)
+                dockTabView.animate().cancel()
+                if (animate) {
+                    dockTabView.animate()
+                        .alpha(0f)
+                        .setDuration(150L)
+                        .withEndAction {
+                            if (overlayHiddenForPause && isDocked) {
+                                dockTabView.visibility = View.INVISIBLE
+                                dockParams.flags = computeWindowFlags(locked = true)
+                                dockParams.alpha = 0f
+                                safeUpdateDockLayout()
+                            }
+                        }
+                        .start()
+                } else {
+                    dockTabView.alpha = 0f
+                    dockTabView.visibility = View.INVISIBLE
+                    dockParams.flags = computeWindowFlags(locked = true)
+                    dockParams.alpha = 0f
+                    safeUpdateDockLayout()
+                }
+            }
+            return
+        }
+
+        overlayHiddenForPause = false
+        if (!isDocked) {
+            container.animate().setListener(null)
+            container.animate().cancel()
+            layoutParams.flags = computeWindowFlags(isLocked)
+            layoutParams.alpha = 1f
+            container.visibility = View.VISIBLE
+            container.scaleX = 1f
+            container.scaleY = 1f
+            container.translationX = 0f
+            safeUpdateContainerLayout()
+            container.requestLayout()
+            container.invalidate()
+            if (animate) {
+                container.alpha = container.alpha.coerceIn(0f, 1f)
+                container.animate()
+                    .alpha(1f)
+                    .setDuration(150L)
+                    .withEndAction {
+                        if (!overlayHiddenForPause && !isDocked) {
+                            container.alpha = 1f
+                        }
+                    }
+                    .start()
+            } else {
+                container.alpha = 1f
+            }
+            lastDisplayKey = null
+        } else {
+            dockTabView.animate().setListener(null)
+            dockTabView.animate().cancel()
+            dockParams.flags = computeWindowFlags(locked = false)
+            dockParams.alpha = 1f
+            dockTabView.visibility = View.VISIBLE
+            safeUpdateDockLayout()
+            if (animate) {
+                dockTabView.alpha = dockTabView.alpha.coerceIn(0f, 1f)
+                dockTabView.animate()
+                    .alpha(1f)
+                    .setDuration(150L)
+                    .withEndAction {
+                        if (!overlayHiddenForPause && isDocked) {
+                            dockTabView.alpha = 1f
+                        }
+                    }
+                    .start()
+            } else {
+                dockTabView.alpha = 1f
+            }
+        }
     }
 
     private fun applyLockVisuals(animate: Boolean) {
@@ -1453,6 +1628,8 @@ class FloatingLyricsService : Service() {
 
                 val track = snap.track
                 if (track == null) {
+                    lastObservedPlaying = false
+                    lastObservedPositionMs = -1L
                     if (currentTrackKey != null) {
                         pendingFetchJob?.cancel()
                         fetchJob?.cancel()
@@ -1471,6 +1648,12 @@ class FloatingLyricsService : Service() {
                     return@collect
                 }
 
+                val wasPlaying = lastObservedPlaying
+                val prevPos = lastObservedPositionMs
+                lastObservedPlaying = snap.isPlaying
+                lastObservedPositionMs = snap.positionMs
+                sessionGoneSinceElapsedMs = null
+
                 if (track.cacheKey != currentTrackKey) {
                     retryNotFoundJob?.cancel()
                     currentTrackKey = track.cacheKey
@@ -1483,14 +1666,8 @@ class FloatingLyricsService : Service() {
                     retriedWithEnrichedMetadata = false
                     retriedNotFoundAfterDelay = false
                     pausedSinceElapsedMs = null
-                    val wasHiddenForPause = overlayHiddenForPause
-                    overlayHiddenForPause = false
-                    if (!isDocked && wasHiddenForPause) {
-                        container.visibility = View.VISIBLE
-                        container.animate().cancel()
-                        container.scaleX = 1f
-                        container.scaleY = 1f
-                        container.alpha = 1f
+                    if (overlayHiddenForPause) {
+                        setOverlayPauseHidden(false, animate = false)
                     }
                     scheduleTrackFetch(track)
                     refreshRenderedState(force = true)
@@ -1502,6 +1679,10 @@ class FloatingLyricsService : Service() {
                     if (isEditChromeVisible) scheduleEditChromeAutoHide()
                 }
 
+                val resumedFromPause = !wasPlaying && snap.isPlaying
+                val playbackChanged = wasPlaying != snap.isPlaying
+                val positionJumped = prevPos >= 0L && abs(snap.positionMs - prevPos) >= 1000L
+
                 val gainedDuration = lastFetchDurationMs <= 0L && track.durationMs > 0L
                 val gainedMediaId = lastFetchMediaId.isNullOrBlank() && !track.mediaId.isNullOrBlank()
                 if (trackLyricsNotFound && !retriedWithEnrichedMetadata && (gainedDuration || gainedMediaId)) {
@@ -1510,6 +1691,20 @@ class FloatingLyricsService : Service() {
                     trackLyricsNotFound = false
                     trackNotFoundAtElapsedMs = null
                     scheduleTrackFetch(track)
+                    refreshRenderedState(force = true)
+                } else if (resumedFromPause) {
+                    pausedSinceElapsedMs = null
+                    if (overlayHiddenForPause) {
+                        setOverlayPauseHidden(false, animate = true)
+                    }
+                    if (currentLines.isEmpty() && !isFetchingLyrics && trackLyricsNotFound) {
+                        trackLyricsNotFound = false
+                        trackNotFoundAtElapsedMs = null
+                        retriedNotFoundAfterDelay = false
+                        scheduleTrackFetch(track)
+                    }
+                    refreshRenderedState(force = true)
+                } else if (playbackChanged || positionJumped) {
                     refreshRenderedState(force = true)
                 }
             }
@@ -1604,6 +1799,13 @@ class FloatingLyricsService : Service() {
     private fun startSyncTicker() {
         scope.launch {
             while (isActive) {
+                if (sessionPollingEnabled) {
+                    pollTickCounter++
+                    if (pollTickCounter >= POLL_SESSION_EVERY_TICKS) {
+                        pollTickCounter = 0
+                        MusicNotificationListener.pollActiveSession(this@FloatingLyricsService)
+                    }
+                }
                 refreshRenderedState(force = false)
                 delay(100L)
             }
@@ -1613,22 +1815,28 @@ class FloatingLyricsService : Service() {
     private fun refreshRenderedState(force: Boolean) {
         val snap = MusicPlaybackBus.state.value
         val nowElapsed = SystemClock.elapsedRealtime()
-        val hasActiveMusic = snap.isPlaying && snap.track != null
+        val hasActiveMusic = snap.track != null && (snap.isPlaying || snap.isBuffering)
 
-        // Strict music-driven visibility: hide completely on pause/stop, auto-shutdown when idle.
+        // Only count session-gone shutdown when the media session itself is gone (never while paused).
+        if (snap.track == null) {
+            if (!isManualPreview && !isGestureActive) {
+                val goneAt = sessionGoneSinceElapsedMs ?: nowElapsed.also { sessionGoneSinceElapsedMs = it }
+                if (nowElapsed - goneAt >= SESSION_GONE_SHUTDOWN_MS) {
+                    stopSelf()
+                    return
+                }
+            } else {
+                sessionGoneSinceElapsedMs = null
+            }
+        } else {
+            sessionGoneSinceElapsedMs = null
+        }
+
+        // Strict music-driven visibility: keep service alive while paused so resume never hits FGS restrictions.
         if (hasActiveMusic) {
             pausedSinceElapsedMs = null
             if (overlayHiddenForPause) {
-                overlayHiddenForPause = false
-                if (!isDocked) {
-                    container.visibility = View.VISIBLE
-                    container.animate().cancel()
-                    container.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160L).start()
-                } else {
-                    dockTabView.visibility = View.VISIBLE
-                    dockTabView.animate().cancel()
-                    dockTabView.animate().alpha(1f).setDuration(160L).start()
-                }
+                setOverlayPauseHidden(false, animate = true)
             }
         } else if (!isManualPreview && !isGestureActive) {
             val startPause = pausedSinceElapsedMs ?: nowElapsed.also { pausedSinceElapsedMs = it }
@@ -1637,37 +1845,8 @@ class FloatingLyricsService : Service() {
             if (currentConfig.autoHideOnPause) {
                 val hideDelayMs = currentConfig.pauseHideDelaySec * 1000L
                 if (!overlayHiddenForPause && idleMs >= hideDelayMs) {
-                    overlayHiddenForPause = true
-                    if (!isDocked) {
-                        container.animate().cancel()
-                        container.animate()
-                            .alpha(0f)
-                            .setDuration(180L)
-                            .withEndAction {
-                                if (overlayHiddenForPause && !isDocked) {
-                                    container.visibility = View.GONE
-                                }
-                            }
-                            .start()
-                    } else {
-                        dockTabView.animate().cancel()
-                        dockTabView.animate()
-                            .alpha(0f)
-                            .setDuration(180L)
-                            .withEndAction {
-                                if (overlayHiddenForPause && isDocked) {
-                                    dockTabView.visibility = View.GONE
-                                }
-                            }
-                            .start()
-                    }
+                    setOverlayPauseHidden(true, animate = true)
                 }
-            }
-
-            if (idleMs >= IDLE_SHUTDOWN_MS) {
-                // Stop cleanly WITHOUT markUserDismissed so the next YouTube Music playback wakes us back up.
-                stopSelf()
-                return
             }
         }
 
@@ -1717,7 +1896,8 @@ class FloatingLyricsService : Service() {
 
             else -> {
                 val rawPos = if (snap.isPlaying) {
-                    snap.positionMs + ((nowElapsed - snap.updatedAtElapsedMs) * snap.playbackSpeed).toLong()
+                    val elapsedMs = (nowElapsed - snap.updatedAtElapsedMs).coerceAtLeast(0L)
+                    snap.positionMs + (elapsedMs * snap.playbackSpeed).toLong()
                 } else {
                     snap.positionMs
                 }
@@ -1948,6 +2128,7 @@ class FloatingLyricsService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         MusicPlaybackBus.setServiceRunning(false)
         MusicPlaybackBus.setOverlayDocked(false)
         scope.cancel()
