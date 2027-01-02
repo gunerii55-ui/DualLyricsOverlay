@@ -685,6 +685,72 @@ class DualLyricsAndroid14InstrumentedTest {
         }
     }
 
+    @Test
+    fun perTrackSyncOffsetPersistsAcrossSaveLyricsAndNudgePillTogglesWithEditMode() {
+        FloatingLyricsService.sessionPollingEnabled = false
+        val db = LyricsCacheDb(context)
+        val track = TrackInfo(title = "Sync Offset Test", artist = "Tester", durationMs = 180_000L)
+        val lines = listOf(
+            LyricLine(0L, "Offset line one", "Ofset satir bir"),
+            LyricLine(5_000L, "Offset line two", "Ofset satir iki")
+        )
+
+        try {
+            // Save offset BEFORE lyrics exist, clamp bounds, and verify survival across saveLyrics
+            db.saveTrackSyncOffset(track.cacheKey, 25_000L)
+            assertEquals(LyricsCacheDb.MAX_SYNC_OFFSET_MS, db.getTrackSyncOffset(track.cacheKey))
+            db.saveTrackSyncOffset(track.cacheKey, -25_000L)
+            assertEquals(LyricsCacheDb.MIN_SYNC_OFFSET_MS, db.getTrackSyncOffset(track.cacheKey))
+            db.saveTrackSyncOffset(track.cacheKey, 1_500L)
+            assertEquals(1_500L, db.getTrackSyncOffset(track.cacheKey))
+
+            db.saveLyrics(track.cacheKey, lines, translationLevel = LyricsCacheDb.LEVEL_AUTO_FREE, isSynced = false)
+            assertEquals(1_500L, db.getTrackSyncOffset(track.cacheKey))
+            val cached = db.getLyrics(track.cacheKey)
+            assertNotNull(cached)
+            assertEquals(1_500L, cached!!.trackSyncOffsetMs)
+            assertFalse(cached.isSynced)
+
+            // Also verify subsequent overwrite of lyrics preserves track_offsets row
+            db.saveLyrics(track.cacheKey, lines, translationLevel = LyricsCacheDb.LEVEL_AI_OR_TURKISH, isSynced = true)
+            assertEquals(1_500L, db.getTrackSyncOffset(track.cacheKey))
+            assertEquals(1_500L, db.getLyrics(track.cacheKey)?.trackSyncOffsetMs)
+
+            val service = startServiceAutoAndWait()
+            MusicPlaybackBus.updatePlayback(
+                PlaybackSnapshot(
+                    track = track,
+                    isPlaying = true,
+                    positionMs = 1_000L,
+                    updatedAtElapsedMs = SystemClock.elapsedRealtime(),
+                    sourcePackage = AutoSessionController.OFFICIAL_YT_MUSIC_PACKAGE
+                )
+            )
+            assertTrue("Service should load saved per-track offset", waitUntil(3_000L) {
+                service.getCurrentTrackSyncOffsetMsForTest() == 1_500L
+            })
+            assertFalse("Nudge pill must stay hidden in borderless mode", service.isSyncNudgeVisibleForTest())
+
+            // Unlock / show edit chrome -> nudge pill becomes visible
+            context.startService(Intent(context, FloatingLyricsService::class.java).apply {
+                action = FloatingLyricsService.ACTION_UNLOCK
+            })
+            assertTrue("Nudge pill must appear in edit mode", waitUntil(2_000L) {
+                service.isSyncNudgeVisibleForTest()
+            })
+
+            // Lock -> nudge pill hides again
+            context.startService(Intent(context, FloatingLyricsService::class.java).apply {
+                action = FloatingLyricsService.ACTION_LOCK
+            })
+            assertTrue("Nudge pill must hide when locked", waitUntil(2_000L) {
+                !service.isSyncNudgeVisibleForTest()
+            })
+        } finally {
+            db.saveTrackSyncOffset(track.cacheKey, 0L)
+        }
+    }
+
     private fun saveScreenshot(name: String) {
         val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
         assertNotNull("uiAutomation.takeScreenshot() returned null for $name", bitmap)

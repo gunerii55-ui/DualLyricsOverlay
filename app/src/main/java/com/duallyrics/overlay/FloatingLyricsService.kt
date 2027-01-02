@@ -17,6 +17,8 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -36,6 +38,7 @@ import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -48,6 +51,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -76,7 +80,14 @@ class FloatingLyricsService : Service() {
         private const val NOT_FOUND_RETRY_DELAY_MS = 8000L
         private const val EDIT_CHROME_AUTO_HIDE_MS = 3500L
         private const val SESSION_GONE_SHUTDOWN_MS = 15 * 60_000L
-        private const val POLL_SESSION_EVERY_TICKS = 5
+        private const val SYNC_TICK_DELAY_MS = 50L
+        private const val POLL_SESSION_EVERY_TICKS = 10
+        private const val BT_REFRESH_EVERY_TICKS = 40
+        private const val LEAD_MS_BLUETOOTH = -80L
+        private const val LEAD_MS_SPEAKER = 120L
+        private const val TRACK_SYNC_STEP_MS = 500L
+        private const val TRACK_SYNC_MIN_MS = -15_000L
+        private const val TRACK_SYNC_MAX_MS = 15_000L
         private const val DEFAULT_OFFSET_Y_DP = 140f
 
         @Volatile
@@ -112,6 +123,11 @@ class FloatingLyricsService : Service() {
     private lateinit var tvOriginal: HaloTextView
     private lateinit var tvTurkish: HaloTextView
     private lateinit var tvNextLine: HaloTextView
+    private lateinit var topEditBar: LinearLayout
+    private lateinit var syncNudgePill: LinearLayout
+    private lateinit var btnSyncBack: TextView
+    private lateinit var tvSyncOffsetValue: TextView
+    private lateinit var btnSyncForward: TextView
     private lateinit var pinButton: FrameLayout
     private lateinit var pinIconView: ImageView
     private lateinit var editFrameDrawable: Drawable
@@ -138,6 +154,11 @@ class FloatingLyricsService : Service() {
     private var isFetchingLyrics = false
     private var lastFetchNeedTranslation = false
     private var isCurrentTrackSynced = true
+    private var currentTrackSyncOffsetMs = 0L
+    private var trackSyncOffsetUserModified = false
+    private var audioManager: AudioManager? = null
+    private var isBluetoothOutputActive = false
+    private var btRefreshTickCounter = 0
     private var trackLyricsNotFound = false
     private var trackNotFoundAtElapsedMs: Long? = null
     private var retriedWithEnrichedMetadata = false
@@ -201,6 +222,12 @@ class FloatingLyricsService : Service() {
     internal fun isTurkishViewVisibleForTest(): Boolean =
         ::tvTurkish.isInitialized && tvTurkish.visibility == View.VISIBLE && tvTurkish.isShown
 
+    internal fun getCurrentTrackSyncOffsetMsForTest(): Long = currentTrackSyncOffsetMs
+
+    internal fun isSyncNudgeVisibleForTest(): Boolean =
+        ::topEditBar.isInitialized && topEditBar.visibility == View.VISIBLE &&
+            ::syncNudgePill.isInitialized && syncNudgePill.isShown
+
     internal fun isDockedForTest(): Boolean = isDocked
 
     internal fun isDockTabVisibleForTest(): Boolean =
@@ -239,6 +266,8 @@ class FloatingLyricsService : Service() {
 
         repository = LyricsRepository(this)
         windowManager = getSystemService(WindowManager::class.java)
+        audioManager = getSystemService(AudioManager::class.java)
+        isBluetoothOutputActive = isBluetoothAudioActive()
         dismissTarget = DismissTargetOverlay(this, windowManager)
 
         val screenW = getScreenWidthPx()
@@ -390,7 +419,7 @@ class FloatingLyricsService : Service() {
             clipChildren = false
             clipToPadding = false
             val padH = (16 * density).toInt()
-            val padTop = (20 * density).toInt()
+            val padTop = (24 * density).toInt()
             val padBottom = (12 * density).toInt()
             setPadding(padH, padTop, padH, padBottom)
             layoutParams = FrameLayout.LayoutParams(
@@ -445,10 +474,99 @@ class FloatingLyricsService : Service() {
         lyricsColumn.addView(tvTurkish)
         lyricsColumn.addView(tvNextLine)
 
-        // Tiny top-center ✓ pin pill leaves all 4 corners 100% free for diagonal resizing
-        val pinBtnSize = (24f * density).toInt()
+        // Compact top-center edit bar (sync nudge pill + ✓ pin pill) leaves all 4 corners 100% free for diagonal resizing
+        val pillHeightPx = (24f * density).toInt()
         val pinIconSize = (13f * density).toInt()
-        val pinTopMargin = (2f * density).toInt()
+        val topBarMargin = (2f * density).toInt()
+        val pillStrokePx = (1f * density).toInt().coerceAtLeast(1)
+
+        btnSyncBack = TextView(this).apply {
+            text = "−"
+            contentDescription = "Senkron geri"
+            isClickable = true
+            isFocusable = false
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            minWidth = (28f * density).toInt()
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                nudgeTrackSync(-TRACK_SYNC_STEP_MS)
+            }
+        }
+
+        tvSyncOffsetValue = TextView(this).apply {
+            text = formatTrackSyncOffset(currentTrackSyncOffsetMs)
+            contentDescription = "Senkron sıfırla"
+            isClickable = true
+            isFocusable = false
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(FRAME_ACCENT_HEX))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            minWidth = (38f * density).toInt()
+            includeFontPadding = false
+            val hPad = (3f * density).toInt()
+            setPadding(hPad, 0, hPad, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                nudgeTrackSync(0L, reset = true)
+            }
+        }
+
+        btnSyncForward = TextView(this).apply {
+            text = "+"
+            contentDescription = "Senkron ileri"
+            isClickable = true
+            isFocusable = false
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            minWidth = (28f * density).toInt()
+            includeFontPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                nudgeTrackSync(TRACK_SYNC_STEP_MS)
+            }
+        }
+
+        syncNudgePill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = pillHeightPx / 2f
+                setColor(Color.parseColor("#7014141F"))
+                setStroke(pillStrokePx, Color.parseColor("#55FFFFFF"))
+            }
+            val hPad = (2f * density).toInt()
+            setPadding(hPad, 0, hPad, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                pillHeightPx
+            ).apply {
+                marginEnd = (6f * density).toInt()
+            }
+            addView(btnSyncBack)
+            addView(tvSyncOffsetValue)
+            addView(btnSyncForward)
+        }
+
         pinIconView = ImageView(this).apply {
             setImageDrawable(OverlayIcons.pinCheckDrawable(density, iconColor = Color.WHITE))
             layoutParams = FrameLayout.LayoutParams(pinIconSize, pinIconSize, Gravity.CENTER)
@@ -460,15 +578,9 @@ class FloatingLyricsService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#7014141F"))
-                setStroke((1f * density).toInt().coerceAtLeast(1), Color.parseColor("#55FFFFFF"))
+                setStroke(pillStrokePx, Color.parseColor("#55FFFFFF"))
             }
-            layoutParams = FrameLayout.LayoutParams(
-                pinBtnSize,
-                pinBtnSize,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                topMargin = pinTopMargin
-            }
+            layoutParams = LinearLayout.LayoutParams(pillHeightPx, pillHeightPx)
             addView(pinIconView)
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -490,8 +602,22 @@ class FloatingLyricsService : Service() {
             }
         }
 
+        topEditBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = topBarMargin
+            }
+            addView(syncNudgePill)
+            addView(pinButton)
+        }
+
         container.addView(lyricsColumn)
-        container.addView(pinButton)
+        container.addView(topEditBar)
 
         val defaultY = (DEFAULT_OFFSET_Y_DP * density).toInt()
         val savedX = prefs.getInt(KEY_OVERLAY_X, 0)
@@ -1551,15 +1677,19 @@ class FloatingLyricsService : Service() {
         editFrameDrawable = buildEditFrameDrawable(ResizeHandle.NONE)
 
         val showChrome = !isLocked && isEditChromeVisible
+        pinButton.isClickable = showChrome
+        btnSyncBack.isClickable = showChrome
+        tvSyncOffsetValue.isClickable = showChrome
+        btnSyncForward.isClickable = showChrome
+
         if (!showChrome) {
-            pinButton.isClickable = false
             if (animate) {
-                pinButton.animate().cancel()
-                pinButton.animate()
+                topEditBar.animate().cancel()
+                topEditBar.animate()
                     .alpha(0f)
                     .setDuration(160L)
                     .withEndAction {
-                        if (isLocked || !isEditChromeVisible) pinButton.visibility = View.GONE
+                        if (isLocked || !isEditChromeVisible) topEditBar.visibility = View.GONE
                     }
                     .start()
 
@@ -1582,14 +1712,13 @@ class FloatingLyricsService : Service() {
                     container.setBackgroundColor(Color.TRANSPARENT)
                 }
             } else {
-                pinButton.animate().cancel()
-                pinButton.alpha = 0f
-                pinButton.visibility = View.GONE
+                topEditBar.animate().cancel()
+                topEditBar.alpha = 0f
+                topEditBar.visibility = View.GONE
                 container.setBackgroundColor(Color.TRANSPARENT)
             }
         } else {
             container.background = editFrameDrawable
-            pinButton.isClickable = true
             if (animate) {
                 editFrameDrawable.alpha = 0
                 borderFadeAnimator = ValueAnimator.ofInt(0, 255).apply {
@@ -1599,15 +1728,15 @@ class FloatingLyricsService : Service() {
                     }
                     start()
                 }
-                pinButton.animate().cancel()
-                pinButton.visibility = View.VISIBLE
-                pinButton.alpha = 0f
-                pinButton.animate().alpha(1f).setDuration(160L).start()
+                topEditBar.animate().cancel()
+                topEditBar.visibility = View.VISIBLE
+                topEditBar.alpha = 0f
+                topEditBar.animate().alpha(1f).setDuration(160L).start()
             } else {
                 editFrameDrawable.alpha = 255
-                pinButton.animate().cancel()
-                pinButton.alpha = 1f
-                pinButton.visibility = View.VISIBLE
+                topEditBar.animate().cancel()
+                topEditBar.alpha = 1f
+                topEditBar.visibility = View.VISIBLE
             }
         }
     }
@@ -1676,6 +1805,9 @@ class FloatingLyricsService : Service() {
                         isFetchingLyrics = false
                         lastFetchNeedTranslation = false
                         isCurrentTrackSynced = true
+                        currentTrackSyncOffsetMs = 0L
+                        trackSyncOffsetUserModified = false
+                        updateSyncNudgeLabel()
                         trackLyricsNotFound = false
                         trackNotFoundAtElapsedMs = null
                         retriedWithEnrichedMetadata = false
@@ -1700,6 +1832,9 @@ class FloatingLyricsService : Service() {
                     isFetchingLyrics = true
                     lastFetchNeedTranslation = currentConfig.showTranslatedLyrics
                     isCurrentTrackSynced = true
+                    currentTrackSyncOffsetMs = 0L
+                    trackSyncOffsetUserModified = false
+                    updateSyncNudgeLabel()
                     trackLyricsNotFound = false
                     trackNotFoundAtElapsedMs = null
                     retriedWithEnrichedMetadata = false
@@ -1757,6 +1892,23 @@ class FloatingLyricsService : Service() {
         isFetchingLyrics = true
         lastFetchNeedTranslation = currentConfig.showTranslatedLyrics
         pendingFetchJob = scope.launch {
+            launch(Dispatchers.IO) {
+                val savedOffset = try {
+                    repository.getTrackSyncOffset(expectedKey)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "getTrackSyncOffset failed for $expectedKey", e)
+                    0L
+                }
+                launch(Dispatchers.Main) {
+                    if (currentTrackKey == expectedKey && !trackSyncOffsetUserModified) {
+                        currentTrackSyncOffsetMs = savedOffset.coerceIn(TRACK_SYNC_MIN_MS, TRACK_SYNC_MAX_MS)
+                        updateSyncNudgeLabel()
+                        refreshRenderedState(force = true)
+                    }
+                }
+            }
             delay(TRACK_FETCH_DEBOUNCE_MS)
             val latestTrack = MusicPlaybackBus.state.value.track
                 ?.takeIf { it.cacheKey == expectedKey } ?: track
@@ -1857,10 +2009,73 @@ class FloatingLyricsService : Service() {
                         MusicNotificationListener.pollActiveSession(this@FloatingLyricsService)
                     }
                 }
+                btRefreshTickCounter++
+                if (btRefreshTickCounter >= BT_REFRESH_EVERY_TICKS) {
+                    btRefreshTickCounter = 0
+                    isBluetoothOutputActive = isBluetoothAudioActive()
+                }
                 refreshRenderedState(force = false)
-                delay(100L)
+                delay(SYNC_TICK_DELAY_MS)
             }
         }
+    }
+
+    private fun isBluetoothAudioActive(): Boolean {
+        val am = audioManager ?: return false
+        return try {
+            val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return false
+            outputs.any { device ->
+                when (device.type) {
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+                    else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Bluetooth audio check failed", e)
+            false
+        }
+    }
+
+    private fun nudgeTrackSync(deltaMs: Long, reset: Boolean = false) {
+        val activeKey = currentTrackKey
+        val nextOffset = if (reset) {
+            0L
+        } else {
+            (currentTrackSyncOffsetMs + deltaMs).coerceIn(TRACK_SYNC_MIN_MS, TRACK_SYNC_MAX_MS)
+        }
+        trackSyncOffsetUserModified = true
+        currentTrackSyncOffsetMs = nextOffset
+        updateSyncNudgeLabel()
+        refreshRenderedState(force = true)
+        if (isEditChromeVisible && !isManualPreview) {
+            scheduleEditChromeAutoHide()
+        }
+        if (!activeKey.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    repository.saveTrackSyncOffset(activeKey, nextOffset)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "saveTrackSyncOffset failed for $activeKey", e)
+                }
+            }
+        }
+    }
+
+    private fun updateSyncNudgeLabel() {
+        if (::tvSyncOffsetValue.isInitialized) {
+            tvSyncOffsetValue.text = formatTrackSyncOffset(currentTrackSyncOffsetMs)
+        }
+    }
+
+    private fun formatTrackSyncOffset(ms: Long): String = when {
+        ms == 0L -> "0.0s"
+        ms > 0L -> String.format(Locale.US, "+%.1fs", ms / 1000.0)
+        else -> String.format(Locale.US, "-%.1fs", -ms / 1000.0)
     }
 
     private fun refreshRenderedState(force: Boolean) {
@@ -1952,8 +2167,9 @@ class FloatingLyricsService : Service() {
                 } else {
                     snap.positionMs
                 }
-                val livePos = (rawPos + currentConfig.syncOffsetMs).coerceAtLeast(0L)
-                val idx = LyricSyncEngine.findActiveLineIndex(currentLines, livePos)
+                val livePos = (rawPos + currentConfig.syncOffsetMs + currentTrackSyncOffsetMs).coerceAtLeast(0L)
+                val effectiveLeadMs = if (isBluetoothOutputActive) LEAD_MS_BLUETOOTH else LEAD_MS_SPEAKER
+                val idx = LyricSyncEngine.findActiveLineIndex(currentLines, livePos, leadMs = effectiveLeadMs)
                 if (idx < 0) {
                     val titleLabel = track.title.ifBlank { track.artist.ifBlank { "Müzik çalıyor" } }
                     alphaMult = 0.68f

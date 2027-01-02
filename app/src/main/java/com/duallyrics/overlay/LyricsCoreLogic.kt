@@ -931,19 +931,45 @@ object YouTubeTimedLyricsParser {
     }
 
     fun parsePlainLyrics(browseJson: String): String? {
-        val match = descShelfStartRegex.find(browseJson) ?: return null
-        val objJson = extractBalancedJson(browseJson, match.range.last, '{', '}') ?: return null
-
-        return try {
-            val shelf = JSONObject(objJson)
-            val runs = shelf.optJSONObject("description")?.optJSONArray("runs") ?: return null
-            if (runs.length() == 0) return null
-            val sb = StringBuilder()
-            for (i in 0 until runs.length()) {
-                val runText = runs.optJSONObject(i)?.optString("text", "").orEmpty()
-                sb.append(runText)
+        val match = descShelfStartRegex.find(browseJson)
+        if (match != null) {
+            val objJson = extractBalancedJson(browseJson, match.range.last, '{', '}')
+            if (objJson != null) {
+                try {
+                    val shelf = JSONObject(objJson)
+                    val runs = shelf.optJSONObject("description")?.optJSONArray("runs")
+                    if (runs != null && runs.length() > 0) {
+                        val sb = StringBuilder()
+                        for (i in 0 until runs.length()) {
+                            sb.append(runs.optJSONObject(i)?.optString("text", "").orEmpty())
+                        }
+                        val descText = sb.toString().trim()
+                        if (descText.isNotEmpty()) return descText
+                    }
+                } catch (_: JSONException) {
+                    // Fall through to untimed timedLyricsData extraction
+                }
             }
-            sb.toString().trim().takeIf { it.isNotEmpty() }
+        }
+
+        // Fallback: ANDROID_MUSIC /browse may include untimed timedLyricsData (lyricLine without cueRange)
+        val timedMatch = timedDataStartRegex.find(browseJson) ?: return null
+        val arrayJson = extractBalancedJson(browseJson, timedMatch.range.last, '[', ']') ?: return null
+        return try {
+            val arr = JSONArray(arrayJson)
+            val lines = ArrayList<String>(arr.length())
+            var hasNonBlank = false
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rawLine = obj.optString("lyricLine", "").trim()
+                if (rawLine.isEmpty() || rawLine.all { it == '♪' || it == '♫' || it.isWhitespace() }) {
+                    if (hasNonBlank) lines.add("")
+                } else {
+                    lines.add(rawLine)
+                    hasNonBlank = true
+                }
+            }
+            if (!hasNonBlank) null else lines.joinToString("\n").trim().takeIf { it.isNotEmpty() }
         } catch (_: JSONException) {
             null
         }
@@ -1083,5 +1109,150 @@ object GtxTranslateParser {
             chunks.add(current)
         }
         return chunks
+    }
+}
+
+object TtmlLyricsParser {
+
+    private const val INSTRUMENTAL_GAP_MS = 3_500L
+    private const val DEFAULT_TTML_FPS = 30L
+    private val bodyRegex = Regex("""<body\b[^>]*>([\s\S]*?)</body>""", RegexOption.IGNORE_CASE)
+    private val paragraphRegex = Regex("""<p\b([^>]*)>([\s\S]*?)</p>""", RegexOption.IGNORE_CASE)
+    private val beginAttrRegex = Regex("""\bbegin\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val endAttrRegex = Regex("""\bend\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val brTagRegex = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+    private val xmlTagRegex = Regex("""<[^>]+>""")
+    private val xmlEntityRegex = Regex("""&(amp|lt|gt|quot|apos|#x[0-9a-fA-F]+|#[0-9]+);""")
+    private val multiSpaceRegex = Regex("""\s+""")
+
+    private val hmsFracRegex = Regex("""^(\d+):(\d{1,2}):(\d{2})\.(\d{1,6})$""")
+    private val msFracRegex = Regex("""^(\d+):(\d{2})\.(\d{1,6})$""")
+    private val msFramesRegex = Regex("""^(\d+):(\d{2}):(\d{1,3})$""")
+    private val msOnlyRegex = Regex("""^(\d+):(\d{2})$""")
+    private val secFracRegex = Regex("""^(\d+)(?:\.(\d{1,6}))?$""")
+
+    fun parse(jsonBody: String): List<LyricLine> {
+        val trimmed = jsonBody.trim()
+        if (trimmed.isEmpty() || !trimmed.startsWith("{")) return emptyList()
+
+        val ttml = try {
+            JSONObject(trimmed).optString("ttml", "")
+        } catch (_: JSONException) {
+            return emptyList()
+        }
+        if (ttml.isBlank()) return emptyList()
+
+        val bodyContent = bodyRegex.find(ttml)?.groupValues?.get(1) ?: ttml
+        val rawEntries = ArrayList<Triple<Long, Long, String>>()
+
+        for (match in paragraphRegex.findAll(bodyContent)) {
+            val attrs = match.groupValues[1]
+            val innerXml = match.groupValues[2]
+            val beginStr = beginAttrRegex.find(attrs)?.groupValues?.get(1)?.trim() ?: continue
+            val beginMs = parseTimestampMs(beginStr) ?: continue
+            val endStr = endAttrRegex.find(attrs)?.groupValues?.get(1)?.trim()
+            val endMs = endStr?.let { parseTimestampMs(it) }?.coerceAtLeast(beginMs) ?: beginMs
+
+            val text = cleanInnerText(innerXml)
+            if (text.isEmpty() || text.all { it == '♪' || it == '♫' || it.isWhitespace() }) {
+                continue
+            }
+            rawEntries.add(Triple(beginMs, endMs, text))
+        }
+
+        if (rawEntries.isEmpty()) return emptyList()
+        rawEntries.sortBy { it.first }
+
+        val result = ArrayList<LyricLine>(rawEntries.size + 4)
+        for (i in rawEntries.indices) {
+            val (beginMs, endMs, text) = rawEntries[i]
+            result.add(LyricLine(timeMs = beginMs, original = text))
+            if (i + 1 < rawEntries.size) {
+                val nextBeginMs = rawEntries[i + 1].first
+                if (endMs > beginMs && endMs < nextBeginMs && (nextBeginMs - endMs) > INSTRUMENTAL_GAP_MS) {
+                    result.add(LyricLine(timeMs = endMs, original = ""))
+                }
+            }
+        }
+        return result
+    }
+
+    internal fun parseTimestampMs(raw: String): Long? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+
+        hmsFracRegex.matchEntire(s)?.let { m ->
+            val h = m.groupValues[1].toLongOrNull() ?: return null
+            val min = m.groupValues[2].toLongOrNull() ?: return null
+            val sec = m.groupValues[3].toLongOrNull() ?: return null
+            val ms = fracToMs(m.groupValues[4])
+            return ((h * 3600L) + (min * 60L) + sec) * 1000L + ms
+        }
+        msFracRegex.matchEntire(s)?.let { m ->
+            val min = m.groupValues[1].toLongOrNull() ?: return null
+            val sec = m.groupValues[2].toLongOrNull() ?: return null
+            val ms = fracToMs(m.groupValues[3])
+            return ((min * 60L) + sec) * 1000L + ms
+        }
+        msFramesRegex.matchEntire(s)?.let { m ->
+            val min = m.groupValues[1].toLongOrNull() ?: return null
+            val sec = m.groupValues[2].toLongOrNull() ?: return null
+            val frames = m.groupValues[3].toLongOrNull() ?: return null
+            return ((min * 60L) + sec) * 1000L + ((frames * 1000L) / DEFAULT_TTML_FPS)
+        }
+        msOnlyRegex.matchEntire(s)?.let { m ->
+            val min = m.groupValues[1].toLongOrNull() ?: return null
+            val sec = m.groupValues[2].toLongOrNull() ?: return null
+            return ((min * 60L) + sec) * 1000L
+        }
+        secFracRegex.matchEntire(s)?.let { m ->
+            val sec = m.groupValues[1].toLongOrNull() ?: return null
+            val ms = fracToMs(m.groupValues[2])
+            return sec * 1000L + ms
+        }
+        return null
+    }
+
+    private fun fracToMs(frac: String): Long {
+        if (frac.isEmpty()) return 0L
+        return when (frac.length) {
+            1 -> (frac.toLongOrNull() ?: 0L) * 100L
+            2 -> (frac.toLongOrNull() ?: 0L) * 10L
+            else -> frac.take(3).toLongOrNull() ?: 0L
+        }
+    }
+
+    private fun cleanInnerText(innerXml: String): String {
+        val withBreaks = brTagRegex.replace(innerXml, " ")
+        val stripped = xmlTagRegex.replace(withBreaks, "")
+        val decoded = decodeXmlEntities(stripped)
+        return multiSpaceRegex.replace(decoded, " ").trim()
+    }
+
+    private fun decodeXmlEntities(text: String): String {
+        if (!text.contains('&')) return text
+        return xmlEntityRegex.replace(text) { m ->
+            when (val ent = m.groupValues[1]) {
+                "amp" -> "&"
+                "lt" -> "<"
+                "gt" -> ">"
+                "quot" -> "\""
+                "apos" -> "'"
+                else -> {
+                    val codePoint = if (ent.startsWith("#x", ignoreCase = true)) {
+                        ent.substring(2).toIntOrNull(16)
+                    } else if (ent.startsWith("#")) {
+                        ent.substring(1).toIntOrNull(10)
+                    } else {
+                        null
+                    }
+                    if (codePoint != null && Character.isValidCodePoint(codePoint)) {
+                        String(Character.toChars(codePoint))
+                    } else {
+                        m.value
+                    }
+                }
+            }
+        }
     }
 }

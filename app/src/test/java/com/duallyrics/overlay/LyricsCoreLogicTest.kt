@@ -928,4 +928,63 @@ class LyricsCoreLogicTest {
         assertNull(pickedFar.syncedLrc)
         assertEquals("Fallback plain", pickedFar.plainLyrics)
     }
+
+    @Test
+    fun ttmlLyricsParser_parsesAppleMusicWordSpansEntitiesAndBreaks() {
+        val ttmlXml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+              <head><metadata><iTunesMetadata><songwriters><songwriter>Artist</songwriter></songwriters></iTunesMetadata></metadata></head>
+              <body dur="03:21.570">
+                <div>
+                  <p begin="27.395" end="28.960"><span begin="27.395" end="27.549">I&apos;ve</span> <span begin="27.549" end="27.740">been</span> <span begin="27.740" end="28.077">tryna</span> <span begin="28.077" end="28.960">call &amp; wait</span></p>
+                  <p begin="35.000" end="38.200"><span>♪</span></p>
+                  <p begin="01:11.980" end="01:14.500"><span>Don&#39;t</span> <span>let</span> <span>&quot;it&quot;</span> <span>fade</span></p>
+                  <p begin="01:16:15" end="01:18.000"><span>Won</span><span>der</span> <span>&#x27;bout</span> <span>you</span></p>
+                  <p begin="01:02:03.450" end="01:02:06.000"><span>Final</span> <span>&lt;line&gt;</span></p>
+                </div>
+              </body>
+            </tt>
+        """.trimIndent()
+        val jsonBody = org.json.JSONObject().put("ttml", ttmlXml).toString()
+
+        val parsed = TtmlLyricsParser.parse(jsonBody)
+        assertEquals(6, parsed.size)
+        assertEquals(LyricLine(27_395L, "I've been tryna call & wait"), parsed[0])
+        assertEquals(LyricLine(28_960L, ""), parsed[1]) // 71980 - 28960 > 3500ms break
+        assertEquals(LyricLine(71_980L, "Don't let \"it\" fade"), parsed[2])
+        assertEquals(LyricLine(76_500L, "Wonder 'bout you"), parsed[3]) // 01:16:15 @ 30fps = 76_500ms
+        assertEquals(LyricLine(78_000L, ""), parsed[4]) // 3723450 - 78000 > 3500ms break
+        assertEquals(LyricLine(3_723_450L, "Final <line>"), parsed[5])
+    }
+
+    @Test
+    fun ttmlLyricsParser_handlesMalformedAndEmptyPayloads() {
+        assertTrue(TtmlLyricsParser.parse("").isEmpty())
+        assertTrue(TtmlLyricsParser.parse("not json").isEmpty())
+        assertTrue(TtmlLyricsParser.parse("""{"ttml":""}""").isEmpty())
+        assertTrue(TtmlLyricsParser.parse("""{"other":"value"}""").isEmpty())
+        assertTrue(TtmlLyricsParser.parse("""{"ttml":"<tt><body><p begin='bad'>x</p></body></tt>"}""").isEmpty())
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_parsePlainLyricsFallsBackToUntimedTimedLyricsData() {
+        val untimedBrowse = """
+            {
+              "frameworkUpdates": {
+                "entityBatchUpdate": {
+                  "timedLyricsData": [
+                    {"lyricLine": "Bare feet on cold stone"},
+                    {"lyricLine": "♪"},
+                    {"lyricLine": "City hum so far below"}
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        assertTrue(YouTubeTimedLyricsParser.parseTimedLyrics(untimedBrowse).isEmpty())
+        assertEquals(
+            "Bare feet on cold stone\n\nCity hum so far below",
+            YouTubeTimedLyricsParser.parsePlainLyrics(untimedBrowse)
+        )
+    }
 }

@@ -36,8 +36,10 @@ class LyricsRepository(private val context: Context) {
             "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=tr&dt=t"
         private const val GTX_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        private const val BETTER_LYRICS_BASE_URL = "https://lyrics-api.boidu.dev/getLyrics"
         private const val YTM_PRIORITY_TIMEOUT_MS = 4_000L
-        private const val YTM_LATE_FALLBACK_TIMEOUT_MS = 4_000L
+        private const val BETTER_LYRICS_TIMEOUT_MS = 2_500L
+        private const val YTM_LATE_FALLBACK_TIMEOUT_MS = 8_000L
         private val MODEL_WATERFALL = listOf(
             "gemini-2.5-flash" to true,
             "gemini-2.5-flash-lite" to true,
@@ -206,18 +208,8 @@ class LyricsRepository(private val context: Context) {
             return@withContext
         }
 
-        // 2. Parallel lookup preferring YouTube Music's own timedLyricsData (exact audio master sync)
+        // 2. 3-way parallel synced waterfall: YTM -> Better Lyrics (Apple TTML) -> LRCLIB (<=10s)
         val fetchOutcome = supervisorScope {
-            val lrcDeferred = async {
-                try {
-                    fetchFromLrclib(candidates, cleanTrack.durationMs)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "LRCLIB lookup failed", e)
-                    LrclibResult(null, null)
-                }
-            }
             val ytmDeferred = async {
                 try {
                     ytmClient.fetchLyrics(track)
@@ -228,7 +220,28 @@ class LyricsRepository(private val context: Context) {
                     null
                 }
             }
+            val betterLyricsDeferred = async {
+                try {
+                    fetchFromBetterLyrics(candidates, cleanTrack.durationMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Better Lyrics lookup failed", e)
+                    null
+                }
+            }
+            val lrcDeferred = async {
+                try {
+                    fetchFromLrclib(candidates, cleanTrack.durationMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "LRCLIB lookup failed", e)
+                    LrclibResult(null, null)
+                }
+            }
 
+            // Tier 1 (Primary): YouTube Music timedLyricsData (exact audio master sync)
             val ytmRes = withTimeoutOrNull(YTM_PRIORITY_TIMEOUT_MS) {
                 ytmDeferred.await()
             }
@@ -236,6 +249,7 @@ class LyricsRepository(private val context: Context) {
             val ytmPlain = ytmRes?.plainText?.takeIf { it.isNotBlank() }
 
             if (ytmSynced != null) {
+                betterLyricsDeferred.cancel()
                 lrcDeferred.cancel()
                 return@supervisorScope FetchOutcome(
                     syncedLines = ytmSynced,
@@ -244,6 +258,22 @@ class LyricsRepository(private val context: Context) {
                 )
             }
 
+            // Tier 2 (Studio Fallback): Better Lyrics Apple Music TTML
+            val betterSynced = withTimeoutOrNull(BETTER_LYRICS_TIMEOUT_MS) {
+                betterLyricsDeferred.await()
+            }?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
+
+            if (betterSynced != null) {
+                lrcDeferred.cancel()
+                ytmDeferred.cancel()
+                return@supervisorScope FetchOutcome(
+                    syncedLines = betterSynced,
+                    lrcPlain = null,
+                    ytmPlain = ytmPlain
+                )
+            }
+
+            // Tier 3 (Community Fallback): LRCLIB with strict <=10s duration guard
             val lrcRes = try {
                 lrcDeferred.await()
             } catch (e: CancellationException) {
@@ -258,6 +288,7 @@ class LyricsRepository(private val context: Context) {
             val lrcPlain = lrcRes.plainLyrics?.takeIf { it.isNotBlank() }
 
             if (lrcSynced != null) {
+                betterLyricsDeferred.cancel()
                 ytmDeferred.cancel()
                 return@supervisorScope FetchOutcome(
                     syncedLines = lrcSynced,
@@ -266,6 +297,7 @@ class LyricsRepository(private val context: Context) {
                 )
             }
 
+            // Late YTM fallback only if YTM timed out at 4s and no other synced source hit
             val lateYtmRes = if (ytmRes == null && ytmDeferred.isActive) {
                 withTimeoutOrNull(YTM_LATE_FALLBACK_TIMEOUT_MS) {
                     ytmDeferred.await()
@@ -273,6 +305,8 @@ class LyricsRepository(private val context: Context) {
             } else {
                 null
             }
+            betterLyricsDeferred.cancel()
+            ytmDeferred.cancel()
             val lateYtmSynced = lateYtmRes?.syncedLines?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
             val finalYtmPlain = ytmPlain ?: lateYtmRes?.plainText?.takeIf { it.isNotBlank() }
 
@@ -346,6 +380,35 @@ class LyricsRepository(private val context: Context) {
         val lrcPlain: String?,
         val ytmPlain: String?
     )
+
+    private suspend fun fetchFromBetterLyrics(
+        candidates: List<Pair<String, String>>,
+        durationMs: Long
+    ): List<LyricLine>? {
+        val durSec = (durationMs / 1000L).coerceAtLeast(0L)
+        val seenKeys = HashSet<String>(4)
+        for (candidate in candidates.take(2)) {
+            val candArtist = candidate.first.trim()
+            val candTitle = candidate.second.trim()
+            if (candArtist.isEmpty() || candTitle.isEmpty()) continue
+            val key = "${candArtist.lowercase(Locale.ROOT)}|${candTitle.lowercase(Locale.ROOT)}"
+            if (!seenKeys.add(key)) continue
+
+            val titleEnc = URLEncoder.encode(candTitle, "UTF-8").replace("+", "%20")
+            val artistEnc = URLEncoder.encode(candArtist, "UTF-8").replace("+", "%20")
+            val url = if (durSec > 0L) {
+                "$BETTER_LYRICS_BASE_URL?s=$titleEnc&a=$artistEnc&d=$durSec"
+            } else {
+                "$BETTER_LYRICS_BASE_URL?s=$titleEnc&a=$artistEnc"
+            }
+            val body = executeGet(url) ?: continue
+            val parsed = TtmlLyricsParser.parse(body)
+            if (parsed.any { it.original.isNotBlank() }) {
+                return parsed
+            }
+        }
+        return null
+    }
 
     private suspend fun fetchFromLrclib(
         candidates: List<Pair<String, String>>,
@@ -921,6 +984,21 @@ class LyricsRepository(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Gemini call failed", e)
             GeminiCallResult.Failed(e.message ?: "Parse or network error")
+        }
+    }
+
+    fun getTrackSyncOffset(trackKey: String): Long = try {
+        db.getTrackSyncOffset(trackKey)
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed reading track sync offset for $trackKey", e)
+        0L
+    }
+
+    fun saveTrackSyncOffset(trackKey: String, offsetMs: Long) {
+        try {
+            db.saveTrackSyncOffset(trackKey, offsetMs)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed saving track sync offset for $trackKey", e)
         }
     }
 

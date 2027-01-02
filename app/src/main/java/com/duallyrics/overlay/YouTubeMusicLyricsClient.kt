@@ -61,8 +61,10 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             if (directResult?.syncedLines != null && directResult.syncedLines.any { it.original.isNotBlank() }) {
                 return directResult
             }
-            if (backupPlain == null && !directResult?.plainText.isNullOrBlank()) {
-                backupPlain = directResult?.plainText
+            if (!directResult?.plainText.isNullOrBlank()) {
+                // Exact playing track on YTM already provided official plain lyrics;
+                // return immediately instead of wasting seconds downloading extra candidates.
+                return directResult
             }
         }
 
@@ -73,6 +75,7 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
                 limit = MAX_VIDEO_ID_CANDIDATES,
                 expectedDurationMs = track.durationMs
             )
+            var extraChecksAfterPlain = 0
             for (videoId in searchedIds) {
                 if (checkedVideoIds.size >= MAX_VIDEO_ID_CANDIDATES) break
                 if (!checkedVideoIds.add(videoId)) continue
@@ -83,6 +86,11 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
                 }
                 if (backupPlain == null && !result?.plainText.isNullOrBlank()) {
                     backupPlain = result?.plainText
+                    continue
+                }
+                if (backupPlain != null) {
+                    extraChecksAfterPlain++
+                    if (extraChecksAfterPlain >= 1) break
                 }
             }
         }
@@ -187,30 +195,31 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             put("context", buildAndroidMusicContext())
             put("browseId", browseId)
         }
+        var amPlainBackup: String? = null
         val amBody = executePost(BROWSE_URL, amPayload.toString(), ANDROID_MUSIC_HEADERS)
         if (amBody != null) {
             val timedLines = YouTubeTimedLyricsParser.parseTimedLyrics(amBody)
             if (timedLines.any { it.original.isNotBlank() }) {
                 return YtmLyricsResult(syncedLines = timedLines, plainText = null)
             }
-            val amPlain = YouTubeTimedLyricsParser.parsePlainLyrics(amBody)
-            if (!amPlain.isNullOrBlank()) {
-                return YtmLyricsResult(syncedLines = null, plainText = amPlain)
-            }
+            amPlainBackup = YouTubeTimedLyricsParser.parsePlainLyrics(amBody)
         }
 
-        // Fallback: WEB_REMIX /browse returns musicDescriptionShelfRenderer for plain/unsynced YTM lyrics
+        // Prefer WEB_REMIX /browse musicDescriptionShelfRenderer (preserves stanza breaks);
+        // fall back to ANDROID_MUSIC untimed timedLyricsData if WEB_REMIX is gated or empty.
         val webPayload = JSONObject().apply {
             put("context", buildWebRemixContext())
             put("browseId", browseId)
         }
-        val webBody = executePost(BROWSE_URL, webPayload.toString(), WEB_REMIX_HEADERS) ?: return null
-        val webPlain = YouTubeTimedLyricsParser.parsePlainLyrics(webBody)
+        val webBody = executePost(BROWSE_URL, webPayload.toString(), WEB_REMIX_HEADERS)
+        val webPlain = webBody?.let { YouTubeTimedLyricsParser.parsePlainLyrics(it) }
         if (!webPlain.isNullOrBlank()) {
             return YtmLyricsResult(syncedLines = null, plainText = webPlain)
         }
 
-        return null
+        return amPlainBackup?.takeIf { it.isNotBlank() }?.let {
+            YtmLyricsResult(syncedLines = null, plainText = it)
+        }
     }
 
     private fun buildWebRemixContext(): JSONObject {
