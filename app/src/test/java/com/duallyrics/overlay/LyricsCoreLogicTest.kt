@@ -89,11 +89,12 @@ class LyricsCoreLogicTest {
         assertEquals(1, LyricSyncEngine.findActiveLineIndex(lines, 6_000L))
         assertEquals(3, LyricSyncEngine.findActiveLineIndex(lines, 20_000L))
 
-        // Compact mode (< 0.85f) with translation -> Turkish only
-        val compactTr = LyricSyncEngine.computeDisplayState(lines[0], scaleFactor = 0.75f)
-        assertFalse(compactTr.showOriginal)
-        assertTrue(compactTr.showTurkish)
-        assertEquals("İlk satır", compactTr.turkishText)
+        // Compact scale (< 0.85f) never hides original line anymore — stays dual
+        val compactDual = LyricSyncEngine.computeDisplayState(lines[0], scaleFactor = 0.75f)
+        assertTrue(compactDual.showOriginal)
+        assertTrue(compactDual.showTurkish)
+        assertEquals("First line", compactDual.originalText)
+        assertEquals("İlk satır", compactDual.turkishText)
 
         // Normal/large mode -> Dual lines
         val dual = LyricSyncEngine.computeDisplayState(lines[0], scaleFactor = 1.0f)
@@ -268,25 +269,47 @@ class LyricsCoreLogicTest {
         val raw = """
             [Intro]
 
-            First line
+            Short
+            This is a much longer lyric line spanning more vocal time
+
             [Chorus]
-            Second line
-            [Nakarat]
-            Third line
+            Final line here
         """.trimIndent()
 
         val paced = PlainLyricsPacer.pacePlainLyrics(raw, durationMs = 200_000L)
-        assertEquals(3, paced.size)
-        assertEquals(10_000L, paced[0].timeMs) // 5% of 200_000
-        assertEquals("First line", paced[0].original)
-        assertEquals(97_000L, paced[1].timeMs) // midpoint between 10_000 and 184_000
-        assertEquals("Second line", paced[1].original)
-        assertEquals(184_000L, paced[2].timeMs) // 92% of 200_000
-        assertEquals("Third line", paced[2].original)
+        val lyricOnly = paced.filter { it.original.isNotBlank() }
+        val breakLines = paced.filter { it.original.isEmpty() }
+        assertEquals(3, lyricOnly.size)
+        assertEquals("Short", lyricOnly[0].original)
+        assertEquals("This is a much longer lyric line spanning more vocal time", lyricOnly[1].original)
+        assertEquals("Final line here", lyricOnly[2].original)
 
+        // Intro starts at 8% clamped to [4s, 18s], ends at 93%
+        assertEquals(16_000L, lyricOnly[0].timeMs)
+        assertEquals(186_000L, lyricOnly[2].timeMs)
+
+        // Longer line receives strictly more display time than shorter line
+        val shortDur = lyricOnly[1].timeMs - lyricOnly[0].timeMs
+        val longToBreakOrNext = (breakLines.firstOrNull()?.timeMs ?: lyricOnly[2].timeMs) - lyricOnly[1].timeMs
+        assertTrue(longToBreakOrNext > shortDur)
+
+        // Blank stanza gap >= 2.5s emits a blank break line ""
+        assertEquals(1, breakLines.size)
+        assertTrue(lyricOnly[2].timeMs - breakLines[0].timeMs >= 2_500L)
+
+        // Monotonic non-decreasing timestamps
+        for (i in 1 until paced.size) {
+            assertTrue(paced[i].timeMs >= paced[i - 1].timeMs)
+        }
+
+        // Intro clamping checks: short track -> 4s, long track -> 18s
+        assertEquals(4_000L, PlainLyricsPacer.pacePlainLyrics("Only line", durationMs = 20_000L)[0].timeMs)
+        assertEquals(18_000L, PlainLyricsPacer.pacePlainLyrics("Only line", durationMs = 300_000L)[0].timeMs)
+
+        // Default duration fallback (210s * 0.08 = 16_800ms)
         val fallback = PlainLyricsPacer.pacePlainLyrics("Only line", durationMs = 0L)
         assertEquals(1, fallback.size)
-        assertEquals(10_500L, fallback[0].timeMs) // 5% of default 210_000
+        assertEquals(16_800L, fallback[0].timeMs)
 
         assertTrue(PlainLyricsPacer.pacePlainLyrics("[Verse 1]\n\n[Outro]", 180_000L).isEmpty())
     }
@@ -296,9 +319,9 @@ class LyricsCoreLogicTest {
         val dualLine = LyricLine(1_000L, "Hello world", "Merhaba dünya")
         val untranslated = LyricLine(2_000L, "No translation", null)
 
-        // AUTO behaves compact < 0.85f and dual >= 0.85f
+        // AUTO stays dual even below compact threshold (never hides original based on scaleFactor)
         val autoCompact = LyricSyncEngine.computeDisplayState(dualLine, 0.75f, DisplayMode.AUTO)
-        assertFalse(autoCompact.showOriginal)
+        assertTrue(autoCompact.showOriginal)
         assertTrue(autoCompact.showTurkish)
         val autoNormal = LyricSyncEngine.computeDisplayState(dualLine, 1.0f, DisplayMode.AUTO)
         assertTrue(autoNormal.showOriginal)
@@ -665,5 +688,244 @@ class LyricsCoreLogicTest {
             "First lyric line\nSecond lyric line\n\nThird lyric line",
             YouTubeTimedLyricsParser.parsePlainLyrics(webRemixBrowseJson)
         )
+    }
+
+    @Test
+    fun syncEngine_booleanTogglesHandleAllFourCombosAndFallbacks() {
+        val dualLine = LyricLine(1_000L, "Hello world", "Merhaba dünya")
+        val untranslated = LyricLine(2_000L, "No translation yet", null)
+        val sameLine = LyricLine(3_000L, "Yeah yeah", "yeah yeah")
+
+        // 1. (true, true) -> dual
+        val bothOn = LyricSyncEngine.computeDisplayState(dualLine, showOriginal = true, showTranslation = true)
+        assertTrue(bothOn.showOriginal)
+        assertEquals("Hello world", bothOn.originalText)
+        assertTrue(bothOn.showTurkish)
+        assertEquals("Merhaba dünya", bothOn.turkishText)
+
+        // (true, true) without translation or identical translation -> original only
+        val bothOnNoTr = LyricSyncEngine.computeDisplayState(untranslated, showOriginal = true, showTranslation = true)
+        assertTrue(bothOnNoTr.showOriginal)
+        assertEquals("No translation yet", bothOnNoTr.originalText)
+        assertFalse(bothOnNoTr.showTurkish)
+        assertEquals("", bothOnNoTr.turkishText)
+
+        val bothOnSame = LyricSyncEngine.computeDisplayState(sameLine, showOriginal = true, showTranslation = true)
+        assertTrue(bothOnSame.showOriginal)
+        assertFalse(bothOnSame.showTurkish)
+
+        // 2. (true, false) -> original only
+        val origOnly = LyricSyncEngine.computeDisplayState(dualLine, showOriginal = true, showTranslation = false)
+        assertTrue(origOnly.showOriginal)
+        assertEquals("Hello world", origOnly.originalText)
+        assertFalse(origOnly.showTurkish)
+        assertEquals("", origOnly.turkishText)
+
+        // 3. (false, true) -> Turkish only when translation exists
+        val trOnly = LyricSyncEngine.computeDisplayState(dualLine, showOriginal = false, showTranslation = true)
+        assertFalse(trOnly.showOriginal)
+        assertEquals("", trOnly.originalText)
+        assertTrue(trOnly.showTurkish)
+        assertEquals("Merhaba dünya", trOnly.turkishText)
+
+        // (false, true) graceful fallback to original when no distinct translation exists
+        val trOnlyFallback = LyricSyncEngine.computeDisplayState(untranslated, showOriginal = false, showTranslation = true)
+        assertTrue(trOnlyFallback.showOriginal)
+        assertEquals("No translation yet", trOnlyFallback.originalText)
+        assertFalse(trOnlyFallback.showTurkish)
+
+        // 4. (false, false) -> safety fallback treated as both true
+        val bothOff = LyricSyncEngine.computeDisplayState(dualLine, showOriginal = false, showTranslation = false)
+        assertTrue(bothOff.showOriginal)
+        assertEquals("Hello world", bothOff.originalText)
+        assertTrue(bothOff.showTurkish)
+        assertEquals("Merhaba dünya", bothOff.turkishText)
+
+        // Blank / null -> EMPTY regardless of toggles
+        assertTrue(LyricSyncEngine.computeDisplayState(null, true, true).isEmpty)
+        assertTrue(LyricSyncEngine.computeDisplayState(LyricLine(0L, "   ", "tr"), false, true).isEmpty)
+    }
+
+    @Test
+    fun gtxTranslateParser_parsesSegmentsAndHandlesMalformedBodies() {
+        val sample = """[[["Merhaba dünya\n","Hello world\n",null,null,10],["Nasılsın\n","How are you",null,null,10]],null,"en"]"""
+        assertEquals("Merhaba dünya\nNasılsın", GtxTranslateParser.parseTranslatedText(sample))
+
+        val withNullSeg = """[[["İlk satır\n","First\n"],[null,"x"],["İkinci","Second"]],null,"en"]"""
+        assertEquals("İlk satır\nİkinci", GtxTranslateParser.parseTranslatedText(withNullSeg))
+
+        assertNull(GtxTranslateParser.parseTranslatedText(""))
+        assertNull(GtxTranslateParser.parseTranslatedText("not json"))
+        assertNull(GtxTranslateParser.parseTranslatedText("[]"))
+        assertNull(GtxTranslateParser.parseTranslatedText("""[[[null,"x"]],null,"en"]"""))
+    }
+
+    @Test
+    fun gtxTranslateParser_chunksUniqueNonBlankLinesWithLimits() {
+        val lines = listOf(
+            "  Hello  ",
+            "",
+            "World",
+            "Hello",
+            "   ",
+            "Third line",
+            "Fourth line",
+            "Fifth line"
+        )
+        val chunks = GtxTranslateParser.chunkUniqueLines(lines, maxLinesPerChunk = 2, maxCharsPerChunk = 1200)
+        assertEquals(
+            listOf(
+                listOf("Hello", "World"),
+                listOf("Third line", "Fourth line"),
+                listOf("Fifth line")
+            ),
+            chunks
+        )
+
+        val charLimited = GtxTranslateParser.chunkUniqueLines(
+            listOf("123456", "789012", "abcd", "efgh"),
+            maxLinesPerChunk = 20,
+            maxCharsPerChunk = 12
+        )
+        assertEquals(
+            listOf(
+                listOf("123456"),
+                listOf("789012", "abcd"),
+                listOf("efgh")
+            ),
+            charLimited
+        )
+
+        val oversized = GtxTranslateParser.chunkUniqueLines(
+            listOf("super-long-line", "ok"),
+            maxLinesPerChunk = 20,
+            maxCharsPerChunk = 5
+        )
+        assertEquals(listOf(listOf("super-long-line"), listOf("ok")), oversized)
+        assertTrue(GtxTranslateParser.chunkUniqueLines(listOf("", "   ")).isEmpty())
+    }
+
+    @Test
+    fun metadataCleaner_isLikelyTurkishRejectsForeignFalsePositives() {
+        // English song repeating the name "Ben" (classic false positive)
+        val benSong = listOf(
+            LyricLine(0L, "Ben, the two of us need look no more"),
+            LyricLine(3000L, "Ben, we don't need to hide"),
+            LyricLine(6000L, "Ben's the one who understands"),
+            LyricLine(9000L, "With a friend to call my own")
+        )
+        assertFalse(TrackMetadataCleaner.isLikelyTurkish(benSong))
+
+        // Spanish words matching ambiguous Turkish words ("ama", "sana")
+        val spanishSong = listOf(
+            LyricLine(0L, "Ella te ama todo el día"),
+            LyricLine(3000L, "Y su alma es sana"),
+            LyricLine(6000L, "Ama la vida siempre"),
+            LyricLine(9000L, "Mi corazón sana hoy")
+        )
+        assertFalse(TrackMetadataCleaner.isLikelyTurkish(spanishSong))
+
+        // German song containing "senden" and Scandinavian "var"
+        val germanNordic = listOf(
+            LyricLine(0L, "Wir senden dir ein Licht"),
+            LyricLine(3000L, "Wir senden dir Liebe"),
+            LyricLine(6000L, "Var är du min vän"),
+            LyricLine(9000L, "Det var en gång")
+        )
+        assertFalse(TrackMetadataCleaner.isLikelyTurkish(germanNordic))
+
+        // Romanian ş-only lines (no ğ/ı/İ and no Turkish words)
+        val romanian = listOf(
+            LyricLine(0L, "Şi nu mai pot"),
+            LyricLine(3000L, "Şi te iubesc"),
+            LyricLine(6000L, "Aşa e viaţa")
+        )
+        assertFalse(TrackMetadataCleaner.isLikelyTurkish(romanian))
+
+        // Single Turkish ad-lib line inside a longer English song
+        val mostlyEnglish = listOf(LyricLine(0L, "Çok güzel aşkım")) +
+            (1..14).map { LyricLine(it * 2000L, "I am singing in English tonight line $it") }
+        assertFalse(TrackMetadataCleaner.isLikelyTurkish(mostlyEnglish))
+
+        // ASCII-folded Turkish song still detected
+        val asciiTurkish = listOf(
+            LyricLine(0L, "Ben seni cok seviyorum"),
+            LyricLine(3000L, "Sen benim her seyimsin"),
+            LyricLine(6000L, "Ama gitme kal burada"),
+            LyricLine(9000L, "Yok senden baskasi")
+        )
+        assertTrue(TrackMetadataCleaner.isLikelyTurkish(asciiTurkish))
+    }
+
+    @Test
+    fun youtubeTimedLyricsParser_durationScoringPrefersExactAudio() {
+        val searchJson = """
+            {
+              "contents": {
+                "items": [
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "longVid405s"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Slow Breath Slow Blinking"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song • Kira West • 4:05"}]}}}
+                      ]
+                    }
+                  },
+                  {
+                    "musicResponsiveListItemRenderer": {
+                      "playlistItemData": {"videoId": "TsimYqIBwPc"},
+                      "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Slow Breath Slow Blinking"}]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Song • Kira West • 3:18"}]}}}
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val ranked = YouTubeTimedLyricsParser.extractSearchCandidates(
+            searchJson = searchJson,
+            expectedTitle = "Slow Breath Slow Blinking",
+            expectedArtist = "Kira West",
+            limit = 5,
+            expectedDurationMs = 198_000L
+        )
+        assertEquals("TsimYqIBwPc", ranked.first())
+        assertEquals(listOf("TsimYqIBwPc", "longVid405s"), ranked)
+    }
+
+    @Test
+    fun lrclibCandidatePicker_enforcesStrict10sSyncedDurationGuard() {
+        // Exact <=3s beats <=10s
+        val closeAndMid = """
+            [
+              {"artistName":"The Weeknd","trackName":"Blinding Lights","duration":206,"syncedLyrics":"[00:01.00]Mid"},
+              {"artistName":"The Weeknd","trackName":"Blinding Lights","duration":202,"syncedLyrics":"[00:01.00]Exact"}
+            ]
+        """.trimIndent()
+        val pickedExact = LyricsRepository.pickBestLrclibCandidate(closeAndMid, 200L, "The Weeknd", "Blinding Lights")
+        assertEquals("[00:01.00]Exact", pickedExact.syncedLrc)
+
+        // <=10s accepted when no <=3s match exists
+        val midOnly = """
+            [
+              {"artistName":"The Weeknd","trackName":"Blinding Lights","duration":209,"syncedLyrics":"[00:01.00]Within10s"}
+            ]
+        """.trimIndent()
+        val pickedMid = LyricsRepository.pickBestLrclibCandidate(midOnly, 200L, "The Weeknd", "Blinding Lights")
+        assertEquals("[00:01.00]Within10s", pickedMid.syncedLrc)
+
+        // >10s synced MUST be rejected; plain fallback remains allowed
+        val farMismatch = """
+            [
+              {"artistName":"The Weeknd","trackName":"Blinding Lights","duration":245,"syncedLyrics":"[00:01.00]Wrong","plainLyrics":"Fallback plain"}
+            ]
+        """.trimIndent()
+        val pickedFar = LyricsRepository.pickBestLrclibCandidate(farMismatch, 200L, "The Weeknd", "Blinding Lights")
+        assertNull(pickedFar.syncedLrc)
+        assertEquals("Fallback plain", pickedFar.plainLyrics)
     }
 }

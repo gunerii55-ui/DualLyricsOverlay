@@ -68,7 +68,11 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
 
         if (checkedVideoIds.size < MAX_VIDEO_ID_CANDIDATES) {
             val candidates = TrackMetadataCleaner.extractSearchCandidates(track.title, track.artist)
-            val searchedIds = searchVideoIds(candidates, limit = MAX_VIDEO_ID_CANDIDATES)
+            val searchedIds = searchVideoIds(
+                candidates = candidates,
+                limit = MAX_VIDEO_ID_CANDIDATES,
+                expectedDurationMs = track.durationMs
+            )
             for (videoId in searchedIds) {
                 if (checkedVideoIds.size >= MAX_VIDEO_ID_CANDIDATES) break
                 if (!checkedVideoIds.add(videoId)) continue
@@ -93,7 +97,8 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
 
     private suspend fun searchVideoIds(
         candidates: List<Pair<String, String>>,
-        limit: Int = MAX_VIDEO_ID_CANDIDATES
+        limit: Int = MAX_VIDEO_ID_CANDIDATES,
+        expectedDurationMs: Long = 0L
     ): List<String> {
         val collected = LinkedHashSet<String>(limit)
         for (candidate in candidates.take(2)) {
@@ -102,14 +107,28 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             val query = "$candArtist $candTitle".trim()
             if (query.isEmpty()) continue
 
-            val filteredIds = executeSearch(query, candTitle, candArtist, useSongsFilter = true, limit = limit)
+            val filteredIds = executeSearch(
+                query = query,
+                expectedTitle = candTitle,
+                expectedArtist = candArtist,
+                useSongsFilter = true,
+                limit = limit,
+                expectedDurationMs = expectedDurationMs
+            )
             for (id in filteredIds) {
                 collected.add(id)
                 if (collected.size >= limit) return collected.toList()
             }
 
             if (collected.size < limit) {
-                val unfilteredIds = executeSearch(query, candTitle, candArtist, useSongsFilter = false, limit = limit)
+                val unfilteredIds = executeSearch(
+                    query = query,
+                    expectedTitle = candTitle,
+                    expectedArtist = candArtist,
+                    useSongsFilter = false,
+                    limit = limit,
+                    expectedDurationMs = expectedDurationMs
+                )
                 for (id in unfilteredIds) {
                     collected.add(id)
                     if (collected.size >= limit) return collected.toList()
@@ -124,7 +143,8 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
         expectedTitle: String,
         expectedArtist: String,
         useSongsFilter: Boolean,
-        limit: Int
+        limit: Int,
+        expectedDurationMs: Long = 0L
     ): List<String> {
         val payload = JSONObject().apply {
             put("context", buildWebRemixContext())
@@ -138,7 +158,8 @@ class YouTubeMusicLyricsClient(private val http: OkHttpClient) {
             searchJson = body,
             expectedTitle = expectedTitle,
             expectedArtist = expectedArtist,
-            limit = limit
+            limit = limit,
+            expectedDurationMs = expectedDurationMs
         )
     }
 

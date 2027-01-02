@@ -60,8 +60,18 @@ class MusicNotificationListener : NotificationListenerService() {
         }
     }
 
+    private data class PublishedSessionStamp(
+        val trackCacheKey: String,
+        val pbState: Int,
+        val pos: Long,
+        val speed: Float,
+        val rawUpdatedAt: Long
+    )
+
     private var sessionManager: MediaSessionManager? = null
     private val trackedControllers = LinkedHashMap<MediaSession.Token, MediaController>()
+    @Volatile
+    private var lastPublishedStamp: PublishedSessionStamp? = null
 
     private val controllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) {
@@ -132,6 +142,7 @@ class MusicNotificationListener : NotificationListenerService() {
             }
         }
         trackedControllers.clear()
+        lastPublishedStamp = null
     }
 
     private fun syncControllers(controllers: List<MediaController>?) {
@@ -220,6 +231,7 @@ class MusicNotificationListener : NotificationListenerService() {
         val chosen = pickBestController(trackedControllers.values, config.onlyYouTubeMusic)
 
         if (chosen == null) {
+            lastPublishedStamp = null
             MusicPlaybackBus.updatePlayback(PlaybackSnapshot())
             MusicPlaybackBus.sessionController.shouldAutoStart(
                 nowElapsedMs = nowElapsed,
@@ -244,6 +256,7 @@ class MusicNotificationListener : NotificationListenerService() {
         }
 
         if (rawTitle.isBlank()) {
+            lastPublishedStamp = null
             MusicPlaybackBus.updatePlayback(PlaybackSnapshot(sourcePackage = chosen.packageName))
             MusicPlaybackBus.sessionController.shouldAutoStart(
                 nowElapsedMs = nowElapsed,
@@ -275,7 +288,22 @@ class MusicNotificationListener : NotificationListenerService() {
         val pos = (pb?.position ?: 0L).coerceAtLeast(0L)
         val speed = (pb?.playbackSpeed ?: 1.0f).takeIf { it > 0.05f && it <= 4.0f } ?: 1.0f
         val rawUpdatedAt = pb?.lastPositionUpdateTime ?: 0L
-        val updatedAt = if (rawUpdatedAt in 1L..nowElapsed) rawUpdatedAt else nowElapsed
+        val stamp = PublishedSessionStamp(
+            trackCacheKey = track.cacheKey,
+            pbState = pbState,
+            pos = pos,
+            speed = speed,
+            rawUpdatedAt = rawUpdatedAt
+        )
+        val prevUpdatedAt = MusicPlaybackBus.state.value.updatedAtElapsedMs
+        val updatedAt = if (rawUpdatedAt in 1L..nowElapsed) {
+            rawUpdatedAt
+        } else if (stamp == lastPublishedStamp && prevUpdatedAt in 1L..nowElapsed) {
+            prevUpdatedAt
+        } else {
+            nowElapsed
+        }
+        lastPublishedStamp = stamp
 
         MusicPlaybackBus.updatePlayback(
             PlaybackSnapshot(

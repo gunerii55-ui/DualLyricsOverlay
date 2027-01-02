@@ -5,6 +5,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.text.Normalizer
 import java.util.Locale
+import kotlin.math.abs
 
 object TrackMetadataCleaner {
 
@@ -107,12 +108,16 @@ object TrackMetadataCleaner {
     private val wordSplitRegex = Regex("""[^\p{L}]+""")
 
     private val turkishSpecificChars = setOf('ğ', 'Ğ', 'ş', 'Ş', 'ı', 'İ')
+    private val turkishUniqueChars = setOf('ğ', 'Ğ', 'ı', 'İ')
     private val turkishLocale = Locale("tr", "TR")
-    private val turkishDistinctWords = setOf(
-        "bir", "ben", "sen", "gibi", "için", "değil", "ama", "çok",
-        "var", "yok", "beni", "seni", "aşk", "gece", "kalbim",
-        "olur", "oldu", "değilim", "senden", "benden", "sana", "bana",
-        "nasıl", "neden", "artık", "hiç", "hep", "yine", "kadar"
+    private val turkishStrongWords = setOf(
+        "bir", "gibi", "için", "icin", "değil", "degil", "çok", "cok",
+        "yok", "beni", "seni", "aşk", "gece", "kalbim", "olur", "oldu",
+        "değilim", "degilim", "benden", "nasıl", "nasil", "neden", "artık", "artik",
+        "hiç", "yine", "kadar", "böyle", "boyle", "şöyle", "şey", "sanki",
+        "belki", "çünkü", "cunku", "şimdi", "simdi", "benim", "senin", "bizim",
+        "sensiz", "yalnız", "yalniz", "seviyorum", "biliyorum", "istiyorum",
+        "özledim", "ozledim", "gözlerin", "gozlerin", "kalbime", "kalbini", "dünya"
     )
 
     fun cleanArtist(raw: String): String {
@@ -334,28 +339,51 @@ object TrackMetadataCleaner {
         if (nonEmpty.isEmpty()) return false
 
         var trCharCount = 0
-        var trWordLines = 0
+        var trCharLines = 0
+        var hasTurkishUniqueChar = false
+        var trStrongWordLines = 0
+        var totalStrongWordHits = 0
         val sample = nonEmpty.take(60)
 
         for (line in sample) {
-            var lineHasTrIndicator = false
+            var lineHasTrChar = false
             for (ch in line) {
                 if (ch in turkishSpecificChars) {
                     trCharCount++
-                    lineHasTrIndicator = true
+                    lineHasTrChar = true
+                    if (ch in turkishUniqueChars) {
+                        hasTurkishUniqueChar = true
+                    }
                 }
             }
-            if (!lineHasTrIndicator) {
-                val words = wordSplitRegex.split(line.lowercase(turkishLocale))
-                if (words.any { it in turkishDistinctWords }) {
-                    lineHasTrIndicator = true
-                }
+            if (lineHasTrChar) trCharLines++
+
+            val words = wordSplitRegex.split(line.lowercase(turkishLocale))
+            val strongHitsInLine = words.count { it in turkishStrongWords }
+            if (strongHitsInLine > 0) {
+                trStrongWordLines++
+                totalStrongWordHits += strongHitsInLine
             }
-            if (lineHasTrIndicator) trWordLines++
         }
 
-        if (trCharCount >= 3) return true
-        return trWordLines * 4 >= sample.size
+        if (sample.size == 1) {
+            return totalStrongWordHits >= 2 || (trCharCount >= 2 && totalStrongWordHits >= 1)
+        }
+
+        // Require Turkish-specific chars across multiple lines (and >=10% of sample)
+        // plus either a strong Turkish word or a Turkish-unique char (excludes Romanian ş-only).
+        if (trCharCount >= 3 &&
+            trCharLines >= 2 &&
+            trCharLines * 10 >= sample.size &&
+            (trStrongWordLines >= 1 || hasTurkishUniqueChar)
+        ) {
+            return true
+        }
+
+        // ASCII-folded Turkish fallback: never triggers on single ambiguous words like "ben"/"ama"/"var".
+        return trStrongWordLines >= 2 &&
+            totalStrongWordHits >= 2 &&
+            trStrongWordLines * 3 >= sample.size
     }
 }
 
@@ -466,9 +494,8 @@ object LyricSyncEngine {
 
     fun computeDisplayState(
         line: LyricLine?,
-        scaleFactor: Float,
-        displayMode: DisplayMode = DisplayMode.AUTO,
-        compactThreshold: Float = 0.85f
+        showOriginal: Boolean,
+        showTranslation: Boolean
     ): DisplayState {
         if (line == null || line.original.isBlank()) return EMPTY
 
@@ -476,31 +503,23 @@ object LyricSyncEngine {
         val tr = line.turkish?.trim().orEmpty()
         val hasTr = tr.isNotEmpty() && !tr.equals(orig, ignoreCase = true)
 
-        return when (displayMode) {
-            DisplayMode.AUTO -> {
-                if (scaleFactor < compactThreshold && hasTr) {
-                    DisplayState(
-                        showOriginal = false,
-                        originalText = "",
-                        showTurkish = true,
-                        turkishText = tr
-                    )
-                } else {
-                    DisplayState(
-                        showOriginal = true,
-                        originalText = orig,
-                        showTurkish = hasTr,
-                        turkishText = if (hasTr) tr else ""
-                    )
-                }
-            }
-            DisplayMode.DUAL_ONLY -> DisplayState(
+        val effOrig = if (!showOriginal && !showTranslation) true else showOriginal
+        val effTr = if (!showOriginal && !showTranslation) true else showTranslation
+
+        return when {
+            effOrig && effTr -> DisplayState(
                 showOriginal = true,
                 originalText = orig,
                 showTurkish = hasTr,
                 turkishText = if (hasTr) tr else ""
             )
-            DisplayMode.TURKISH_ONLY -> {
+            effOrig && !effTr -> DisplayState(
+                showOriginal = true,
+                originalText = orig,
+                showTurkish = false,
+                turkishText = ""
+            )
+            else -> {
                 if (hasTr) {
                     DisplayState(
                         showOriginal = false,
@@ -519,6 +538,26 @@ object LyricSyncEngine {
             }
         }
     }
+
+    fun computeDisplayState(
+        line: LyricLine?,
+        scaleFactor: Float,
+        displayMode: DisplayMode = DisplayMode.AUTO,
+        compactThreshold: Float = 0.85f
+    ): DisplayState {
+        return when (displayMode) {
+            DisplayMode.TURKISH_ONLY -> computeDisplayState(
+                line = line,
+                showOriginal = false,
+                showTranslation = true
+            )
+            DisplayMode.AUTO, DisplayMode.DUAL_ONLY -> computeDisplayState(
+                line = line,
+                showOriginal = true,
+                showTranslation = true
+            )
+        }
+    }
 }
 
 object PlainLyricsPacer {
@@ -526,31 +565,82 @@ object PlainLyricsPacer {
     private val sectionHeaderRegex = Regex("""^\[[^\]]+]$""")
     private const val DEFAULT_DURATION_MS = 210_000L
     private const val MIN_VALID_DURATION_MS = 15_000L
+    private const val MIN_INTRO_MS = 4_000L
+    private const val MAX_INTRO_MS = 18_000L
+    private const val STANZA_PAUSE_WEIGHT = 1.8
+    private const val MIN_STANZA_GAP_FOR_BREAK_MS = 2_500L
+
+    private data class WeightedLyric(
+        val text: String,
+        val hasStanzaBreakBefore: Boolean
+    )
 
     fun pacePlainLyrics(plainText: String, durationMs: Long): List<LyricLine> {
         if (plainText.isBlank()) return emptyList()
 
-        val cleanedLines = plainText.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !sectionHeaderRegex.matches(it) }
-            .toList()
+        val items = ArrayList<WeightedLyric>()
+        var pendingBreak = false
+        for (rawLine in plainText.replace("\r\n", "\n").replace('\r', '\n').lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || sectionHeaderRegex.matches(trimmed)) {
+                if (items.isNotEmpty()) {
+                    pendingBreak = true
+                }
+                continue
+            }
+            items.add(WeightedLyric(text = trimmed, hasStanzaBreakBefore = pendingBreak))
+            pendingBreak = false
+        }
 
-        if (cleanedLines.isEmpty()) return emptyList()
+        if (items.isEmpty()) return emptyList()
 
         val effectiveDurationMs = durationMs.takeIf { it > MIN_VALID_DURATION_MS } ?: DEFAULT_DURATION_MS
-        val startMs = (effectiveDurationMs * 0.05).toLong()
-        val endMs = (effectiveDurationMs * 0.92).toLong()
+        val introMs = (effectiveDurationMs * 0.08).toLong().coerceIn(MIN_INTRO_MS, MAX_INTRO_MS)
+        val endMs = (effectiveDurationMs * 0.93).toLong()
 
-        if (cleanedLines.size == 1) {
-            return listOf(LyricLine(timeMs = startMs, original = cleanedLines[0]))
+        if (items.size == 1) {
+            return listOf(LyricLine(timeMs = introMs, original = items[0].text))
         }
 
-        val spanMs = (endMs - startMs).coerceAtLeast(1L)
-        val denominator = (cleanedLines.size - 1).toDouble()
-        return cleanedLines.mapIndexed { idx, text ->
-            val timeMs = startMs + ((idx / denominator) * spanMs).toLong()
-            LyricLine(timeMs = timeMs, original = text)
+        fun lineWeight(text: String): Double = text.length.coerceIn(10, 65) / 28.0
+
+        var totalWeight = 0.0
+        for (i in 0 until items.size - 1) {
+            totalWeight += lineWeight(items[i].text)
+            if (items[i + 1].hasStanzaBreakBefore) {
+                totalWeight += STANZA_PAUSE_WEIGHT
+            }
         }
+        val safeTotalWeight = totalWeight.coerceAtLeast(0.0001)
+        val spanMs = (endMs - introMs).coerceAtLeast(1L)
+
+        val result = ArrayList<LyricLine>(items.size + 6)
+        var accumWeight = 0.0
+        for (i in items.indices) {
+            val timeMs = if (i == items.lastIndex) {
+                endMs
+            } else {
+                introMs + ((accumWeight / safeTotalWeight) * spanMs).toLong()
+            }
+            result.add(LyricLine(timeMs = timeMs, original = items[i].text))
+
+            if (i < items.lastIndex) {
+                accumWeight += lineWeight(items[i].text)
+                if (items[i + 1].hasStanzaBreakBefore) {
+                    val breakStartMs = introMs + ((accumWeight / safeTotalWeight) * spanMs).toLong()
+                    accumWeight += STANZA_PAUSE_WEIGHT
+                    val nextLineMs = if (i + 1 == items.lastIndex) {
+                        endMs
+                    } else {
+                        introMs + ((accumWeight / safeTotalWeight) * spanMs).toLong()
+                    }
+                    if (nextLineMs - breakStartMs >= MIN_STANZA_GAP_FOR_BREAK_MS) {
+                        result.add(LyricLine(timeMs = breakStartMs, original = ""))
+                    }
+                }
+            }
+        }
+        return result
     }
 }
 
@@ -567,6 +657,7 @@ object YouTubeTimedLyricsParser {
     private val timedDataStartRegex = Regex(""""timedLyricsData"\s*:\s*\[""")
     private val descShelfStartRegex = Regex(""""musicDescriptionShelfRenderer"\s*:\s*\{""")
     private val whitespaceSplitRegex = Regex("""\s+""")
+    private val subtitleDurationRegex = Regex("""(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\d:])""")
     private const val INSTRUMENTAL_GAP_MS = 3500L
 
     fun extractVideoIds(searchJson: String, limit: Int = 3): List<String> {
@@ -583,7 +674,8 @@ object YouTubeTimedLyricsParser {
         searchJson: String,
         expectedTitle: String,
         expectedArtist: String,
-        limit: Int = 5
+        limit: Int = 5,
+        expectedDurationMs: Long = 0L
     ): List<String> {
         if (limit <= 0 || searchJson.isEmpty()) return emptyList()
         val parsedItems = try {
@@ -602,7 +694,7 @@ object YouTubeTimedLyricsParser {
         val cleanExpArtist = TrackMetadataCleaner.cleanArtist(expectedArtist)
 
         val scored = parsedItems.mapIndexed { idx, item ->
-            val sc = scoreSearchCandidate(expectedTitle, cleanExpArtist, item)
+            val sc = scoreSearchCandidate(expectedTitle, cleanExpArtist, item, expectedDurationMs)
             Triple(idx, item, sc)
         }.sortedWith(compareByDescending<Triple<Int, YtmSearchCandidate, Int>> { it.third }.thenBy { it.first })
 
@@ -672,10 +764,21 @@ object YouTubeTimedLyricsParser {
         return sb.toString().trim()
     }
 
+    private fun parseSubtitleDurationSeconds(subtitle: String): Long {
+        val lastMatch = subtitleDurationRegex.findAll(subtitle).lastOrNull() ?: return 0L
+        val hours = lastMatch.groupValues[1].toLongOrNull() ?: 0L
+        val minutes = lastMatch.groupValues[2].toLongOrNull() ?: return 0L
+        val seconds = lastMatch.groupValues[3].toLongOrNull() ?: return 0L
+        if (seconds !in 0L..59L) return 0L
+        if (hours > 0L && minutes !in 0L..59L) return 0L
+        return hours * 3600L + minutes * 60L + seconds
+    }
+
     private fun scoreSearchCandidate(
         expectedTitle: String,
         expectedArtist: String,
-        item: YtmSearchCandidate
+        item: YtmSearchCandidate,
+        expectedDurationMs: Long = 0L
     ): Int {
         fun normalize(raw: String): String {
             val pre = raw.replace('ı', 'i').replace('İ', 'i')
@@ -760,7 +863,20 @@ object YouTubeTimedLyricsParser {
             else -> 20
         }
         val officialBonus = if (item.subtitle.startsWith("Song", ignoreCase = true) || item.subtitle.contains('•')) 15 else 0
-        return titleScore + artistScore + officialBonus
+        val expectedDurSec = (expectedDurationMs / 1000L).coerceAtLeast(0L)
+        val candidateDurSec = parseSubtitleDurationSeconds(item.subtitle)
+        val durationBonus = if (expectedDurSec > 0L && candidateDurSec > 0L) {
+            val diff = abs(candidateDurSec - expectedDurSec)
+            when {
+                diff <= 3L -> 60
+                diff <= 8L -> 25
+                diff > 15L -> -45
+                else -> 0
+            }
+        } else {
+            0
+        }
+        return titleScore + artistScore + officialBonus + durationBonus
     }
 
     fun extractVideoId(searchJson: String): String? {
@@ -902,5 +1018,70 @@ object GeminiResponseParser {
             }
         }
         return result
+    }
+}
+
+object GtxTranslateParser {
+
+    fun parseTranslatedText(jsonBody: String): String? {
+        if (jsonBody.isBlank()) return null
+        return try {
+            val root = JSONArray(jsonBody)
+            val segments = root.optJSONArray(0) ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until segments.length()) {
+                val seg = segments.optJSONArray(i) ?: continue
+                if (!seg.isNull(0)) {
+                    val part = seg.optString(0, "")
+                    if (part.isNotEmpty()) {
+                        sb.append(part)
+                    }
+                }
+            }
+            sb.toString()
+                .replace("\r\n", "\n")
+                .trim('\r', '\n')
+                .takeIf { it.isNotBlank() }
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    fun chunkUniqueLines(
+        lines: List<String>,
+        maxLinesPerChunk: Int = 20,
+        maxCharsPerChunk: Int = 1200
+    ): List<List<String>> {
+        val safeMaxLines = maxLinesPerChunk.coerceAtLeast(1)
+        val safeMaxChars = maxCharsPerChunk.coerceAtLeast(1)
+        val unique = LinkedHashSet<String>()
+        for (raw in lines) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) {
+                unique.add(trimmed)
+            }
+        }
+        if (unique.isEmpty()) return emptyList()
+
+        val chunks = ArrayList<List<String>>()
+        var current = ArrayList<String>(minOf(safeMaxLines, unique.size))
+        var currentChars = 0
+
+        for (line in unique) {
+            val addedChars = if (current.isEmpty()) line.length else line.length + 1
+            if (current.isNotEmpty() &&
+                (current.size >= safeMaxLines || currentChars + addedChars > safeMaxChars)
+            ) {
+                chunks.add(current)
+                current = ArrayList(safeMaxLines)
+                currentChars = 0
+            }
+            current.add(line)
+            currentChars += if (current.size == 1) line.length else line.length + 1
+        }
+        if (current.isNotEmpty()) {
+            chunks.add(current)
+        }
+        return chunks
     }
 }

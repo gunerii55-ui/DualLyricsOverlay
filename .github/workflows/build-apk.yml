@@ -106,7 +106,15 @@ jobs:
             adb shell appops set com.duallyrics.overlay SYSTEM_ALERT_WINDOW allow
             adb shell pm grant com.duallyrics.overlay android.permission.POST_NOTIFICATIONS || true
             adb shell cmd notification allow_listener com.duallyrics.overlay/com.duallyrics.overlay.MusicNotificationListener || true
-            gradle connectedDebugAndroidTest --stacktrace
+            TEST_RC=0
+            gradle connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true --stacktrace || TEST_RC=$?
+            mkdir -p android14-screenshots
+            adb shell "ls -la /sdcard/Android/data/com.duallyrics.overlay/files/ 2>/dev/null || true"
+            adb shell "ls /sdcard/Android/data/com.duallyrics.overlay/files/screen_*.png 2>/dev/null || true" | tr -d '\r' | while IFS= read -r f; do
+              [ -n "$f" ] && adb pull "$f" android14-screenshots/ || true
+            done
+            ls -la android14-screenshots/ || true
+            exit $TEST_RC
 
       - name: Upload Android 14 Test Reports
         if: always()
@@ -114,3 +122,10 @@ jobs:
         with:
           name: android14-test-reports
           path: app/build/reports/androidTests/connected/
+
+      - name: Upload Android 14 Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android14-screenshots
+          path: android14-screenshots/

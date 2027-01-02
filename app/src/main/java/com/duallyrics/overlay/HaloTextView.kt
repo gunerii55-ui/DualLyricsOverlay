@@ -27,8 +27,9 @@ class HaloTextView @JvmOverloads constructor(
     private var shadowColor = 0xCC000000.toInt()
 
     init {
-        val pad = (6f * density).toInt()
-        setPadding(pad, (2f * density).toInt(), pad, (2f * density).toInt())
+        val padH = (8f * density).toInt()
+        val padV = (4f * density).toInt()
+        setPadding(padH, padV, padH, padV)
         includeFontPadding = false
     }
 

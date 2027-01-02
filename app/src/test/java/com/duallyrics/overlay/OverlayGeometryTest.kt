@@ -320,4 +320,106 @@ class OverlayGeometryTest {
         assertFalse(OverlayGeometry.isInsideDismissZone(555f, 1855f, 500f, 1800f, 76))
         assertFalse(OverlayGeometry.isInsideDismissZone(500f, 1800f, 500f, 1800f, 0))
     }
+
+    @Test
+    fun `OverlayConfig defaults have both original and translation enabled`() {
+        val cfg = OverlayConfig()
+        assertTrue(cfg.showOriginalLyrics)
+        assertTrue(cfg.showTranslatedLyrics)
+    }
+
+    @Test
+    fun `withOriginalToggle supports all valid modes and flips translation on when needed`() {
+        val dual = OverlayConfig(showOriginalLyrics = true, showTranslatedLyrics = true)
+        val trOnly = dual.withOriginalToggle(false)
+        assertFalse(trOnly.showOriginalLyrics)
+        assertTrue(trOnly.showTranslatedLyrics)
+
+        val backToDual = trOnly.withOriginalToggle(true)
+        assertTrue(backToDual.showOriginalLyrics)
+        assertTrue(backToDual.showTranslatedLyrics)
+
+        val origOnly = OverlayConfig(showOriginalLyrics = true, showTranslatedLyrics = false)
+        val oneTapToTr = origOnly.withOriginalToggle(false)
+        assertFalse(oneTapToTr.showOriginalLyrics)
+        assertTrue(oneTapToTr.showTranslatedLyrics)
+
+        val invalidBothOff = OverlayConfig(showOriginalLyrics = false, showTranslatedLyrics = false)
+        val guardedOff = invalidBothOff.withOriginalToggle(false)
+        assertFalse(guardedOff.showOriginalLyrics)
+        assertTrue(guardedOff.showTranslatedLyrics)
+
+        val guardedOn = invalidBothOff.withOriginalToggle(true)
+        assertTrue(guardedOn.showOriginalLyrics)
+        assertFalse(guardedOn.showTranslatedLyrics)
+    }
+
+    @Test
+    fun `withTranslatedToggle supports all valid modes and flips original on when needed`() {
+        val dual = OverlayConfig(showOriginalLyrics = true, showTranslatedLyrics = true)
+        val origOnly = dual.withTranslatedToggle(false)
+        assertTrue(origOnly.showOriginalLyrics)
+        assertFalse(origOnly.showTranslatedLyrics)
+
+        val backToDual = origOnly.withTranslatedToggle(true)
+        assertTrue(backToDual.showOriginalLyrics)
+        assertTrue(backToDual.showTranslatedLyrics)
+
+        val trOnly = OverlayConfig(showOriginalLyrics = false, showTranslatedLyrics = true)
+        val oneTapToOrig = trOnly.withTranslatedToggle(false)
+        assertTrue(oneTapToOrig.showOriginalLyrics)
+        assertFalse(oneTapToOrig.showTranslatedLyrics)
+
+        val invalidBothOff = OverlayConfig(showOriginalLyrics = false, showTranslatedLyrics = false)
+        val guardedOff = invalidBothOff.withTranslatedToggle(false)
+        assertTrue(guardedOff.showOriginalLyrics)
+        assertFalse(guardedOff.showTranslatedLyrics)
+
+        val guardedOn = invalidBothOff.withTranslatedToggle(true)
+        assertFalse(guardedOn.showOriginalLyrics)
+        assertTrue(guardedOn.showTranslatedLyrics)
+    }
+
+    @Test
+    fun `OverlaySettingsStore sanitize never leaves both switches off`() {
+        val forcedDual = OverlaySettingsStore.sanitize(
+            OverlayConfig(showOriginalLyrics = false, showTranslatedLyrics = false)
+        )
+        assertTrue(forcedDual.showOriginalLyrics)
+        assertTrue(forcedDual.showTranslatedLyrics)
+
+        val origOnly = OverlaySettingsStore.sanitize(
+            OverlayConfig(showOriginalLyrics = true, showTranslatedLyrics = false)
+        )
+        assertTrue(origOnly.showOriginalLyrics)
+        assertFalse(origOnly.showTranslatedLyrics)
+
+        val trOnly = OverlaySettingsStore.sanitize(
+            OverlayConfig(showOriginalLyrics = false, showTranslatedLyrics = true)
+        )
+        assertFalse(trOnly.showOriginalLyrics)
+        assertTrue(trOnly.showTranslatedLyrics)
+    }
+
+    @Test
+    fun `toggle sequence never produces both switches disabled`() {
+        var cfg = OverlayConfig()
+        val ops: List<(OverlayConfig) -> OverlayConfig> = listOf(
+            { it.withOriginalToggle(false) },
+            { it.withTranslatedToggle(false) },
+            { it.withOriginalToggle(false) },
+            { it.withTranslatedToggle(true) },
+            { it.withOriginalToggle(true) },
+            { it.withTranslatedToggle(false) },
+            { it.withOriginalToggle(false) },
+            { it.withTranslatedToggle(false) }
+        )
+        for (op in ops) {
+            cfg = op(cfg)
+            assertTrue(
+                "At least one subtitle switch must remain ON, got orig=${cfg.showOriginalLyrics}, tr=${cfg.showTranslatedLyrics}",
+                cfg.showOriginalLyrics || cfg.showTranslatedLyrics
+            )
+        }
+    }
 }

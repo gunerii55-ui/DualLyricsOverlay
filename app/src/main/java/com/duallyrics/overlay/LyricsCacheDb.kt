@@ -7,14 +7,28 @@ import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONArray
 import org.json.JSONObject
 
-class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.db", null, 3) {
+data class CachedLyrics(
+    val lines: List<LyricLine>,
+    val translationLevel: Int,
+    val isSynced: Boolean = true
+)
+
+class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.db", null, DB_VERSION) {
+
+    companion object {
+        const val DB_VERSION = 4
+        const val LEVEL_NONE = 0
+        const val LEVEL_AUTO_FREE = 1
+        const val LEVEL_AI_OR_TURKISH = 2
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             "CREATE TABLE IF NOT EXISTS tracks (" +
                 "track_key TEXT PRIMARY KEY, " +
                 "payload_json TEXT NOT NULL, " +
-                "has_translation INTEGER NOT NULL DEFAULT 0, " +
+                "translation_level INTEGER NOT NULL DEFAULT 0, " +
+                "is_synced INTEGER NOT NULL DEFAULT 1, " +
                 "updated_at INTEGER NOT NULL)"
         )
     }
@@ -24,14 +38,15 @@ class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.
         onCreate(db)
     }
 
-    fun getLyrics(trackKey: String): Pair<List<LyricLine>, Boolean>? {
+    fun getLyrics(trackKey: String): CachedLyrics? {
         readableDatabase.rawQuery(
-            "SELECT payload_json, has_translation FROM tracks WHERE track_key = ?",
+            "SELECT payload_json, translation_level, is_synced FROM tracks WHERE track_key = ?",
             arrayOf(trackKey)
         ).use { cursor ->
             if (!cursor.moveToFirst()) return null
             val arr = JSONArray(cursor.getString(0))
-            val hasTr = cursor.getInt(1) == 1
+            val level = cursor.getInt(1).coerceIn(LEVEL_NONE, LEVEL_AI_OR_TURKISH)
+            val isSynced = cursor.getInt(2) != 0
             val lines = ArrayList<LyricLine>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -43,11 +58,16 @@ class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.
                     )
                 )
             }
-            return lines to hasTr
+            return CachedLyrics(lines = lines, translationLevel = level, isSynced = isSynced)
         }
     }
 
-    fun saveLyrics(trackKey: String, lines: List<LyricLine>, hasTranslation: Boolean) {
+    fun saveLyrics(
+        trackKey: String,
+        lines: List<LyricLine>,
+        translationLevel: Int,
+        isSynced: Boolean = true
+    ) {
         val arr = JSONArray()
         for (line in lines) {
             arr.put(
@@ -61,10 +81,20 @@ class LyricsCacheDb(context: Context) : SQLiteOpenHelper(context, "lyrics_cache.
         val values = ContentValues().apply {
             put("track_key", trackKey)
             put("payload_json", arr.toString())
-            put("has_translation", if (hasTranslation) 1 else 0)
+            put("translation_level", translationLevel.coerceIn(LEVEL_NONE, LEVEL_AI_OR_TURKISH))
+            put("is_synced", if (isSynced) 1 else 0)
             put("updated_at", System.currentTimeMillis())
         }
         writableDatabase.insertWithOnConflict("tracks", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun saveLyrics(trackKey: String, lines: List<LyricLine>, hasTranslation: Boolean) {
+        saveLyrics(
+            trackKey = trackKey,
+            lines = lines,
+            translationLevel = if (hasTranslation) LEVEL_AI_OR_TURKISH else LEVEL_NONE,
+            isSynced = true
+        )
     }
 
     fun getCachedTrackCount(): Int {

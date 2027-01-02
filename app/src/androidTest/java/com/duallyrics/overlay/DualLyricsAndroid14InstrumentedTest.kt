@@ -1,13 +1,20 @@
 package com.duallyrics.overlay
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.util.Log
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.CompoundButton
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,9 +28,12 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
@@ -51,7 +61,9 @@ class DualLyricsAndroid14InstrumentedTest {
                 pauseHideDelaySec = 1,
                 autoStartOnYouTubeMusic = true,
                 onlyYouTubeMusic = true,
-                ghostTouchThroughByDefault = false
+                ghostTouchThroughByDefault = false,
+                showOriginalLyrics = true,
+                showTranslatedLyrics = true
             )
         }
     }
@@ -68,7 +80,9 @@ class DualLyricsAndroid14InstrumentedTest {
                 pauseHideDelaySec = 1,
                 autoStartOnYouTubeMusic = true,
                 onlyYouTubeMusic = true,
-                ghostTouchThroughByDefault = false
+                ghostTouchThroughByDefault = false,
+                showOriginalLyrics = true,
+                showTranslatedLyrics = true
             )
         }
     }
@@ -387,11 +401,13 @@ class DualLyricsAndroid14InstrumentedTest {
             TrackInfo(title = "Senden Daha Güzel", artist = "Duman", durationMs = 240_000L),
             TrackInfo(title = "Blinding Lights", artist = "The Weeknd", durationMs = 200_000L)
         )
+        val mustBeYtmSynced = setOf("Dina Ayada|no rush (feat. Gunna)", "Duman|Senden Daha Güzel", "The Weeknd|Blinding Lights")
 
         for (track in targets) {
             val latch = CountDownLatch(1)
             val linesRef = AtomicReference<List<LyricLine>>(emptyList())
             val notFoundRef = AtomicReference(false)
+            val syncRef = AtomicReference<Boolean?>(null)
 
             repo.loadTrackLyrics(
                 track = track,
@@ -403,6 +419,10 @@ class DualLyricsAndroid14InstrumentedTest {
                 onNotFound = {
                     notFoundRef.set(true)
                     latch.countDown()
+                },
+                needTranslation = false,
+                onSyncStatus = { synced ->
+                    syncRef.set(synced)
                 }
             )
 
@@ -413,7 +433,54 @@ class DualLyricsAndroid14InstrumentedTest {
                 "Expected >= 10 lines for ${track.artist} - ${track.title}, got $nonBlankCount",
                 nonBlankCount >= 10
             )
+            if ("${track.artist}|${track.title}" in mustBeYtmSynced) {
+                assertEquals(
+                    "Expected real synced lyrics (isSynced=true) for ${track.artist} - ${track.title}",
+                    true,
+                    syncRef.get()
+                )
+            }
         }
+
+        // Plain-only YTM track (Kira West - Slow Breath Slow Blinking): must return paced unsynced lyrics (isSynced=false) + Turkish translation
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GEMINI_API_KEY, "")
+            .commit()
+        val kwOrigRef = AtomicReference<List<LyricLine>>(emptyList())
+        val kwTrRef = AtomicReference<List<LyricLine>>(emptyList())
+        val kwNotFoundRef = AtomicReference(false)
+        val kwSyncRef = AtomicReference<Boolean?>(null)
+        repo.loadTrackLyrics(
+            track = TrackInfo(
+                title = "Slow Breath Slow Blinking",
+                artist = "Kira West",
+                durationMs = 198_000L,
+                mediaId = "TsimYqIBwPc"
+            ),
+            onOriginalReady = { lines -> kwOrigRef.set(lines) },
+            onTranslationReady = { lines -> kwTrRef.set(lines) },
+            onNotFound = { kwNotFoundRef.set(true) },
+            needTranslation = true,
+            onSyncStatus = { synced -> kwSyncRef.set(synced) }
+        )
+        assertFalse("Kira West - Slow Breath Slow Blinking must be found via YTM plain lyrics", kwNotFoundRef.get())
+        assertEquals("Kira West - Slow Breath Slow Blinking must report isSynced=false", false, kwSyncRef.get())
+        val kwNonBlank = kwOrigRef.get().count { it.original.isNotBlank() }
+        assertTrue("Expected >= 10 paced lines for Kira West, got $kwNonBlank", kwNonBlank >= 10)
+        assertEquals(
+            "Expected weighted intro start ~15840ms for 198s track",
+            15_840L,
+            kwOrigRef.get().first().timeMs
+        )
+        val kwTranslatedCount = kwTrRef.get().count {
+            it.original.isNotBlank() && !it.turkish.isNullOrBlank() &&
+                !it.turkish!!.equals(it.original, ignoreCase = true)
+        }
+        assertTrue(
+            "Expected zero-key Turkish translations for Kira West (got $kwTranslatedCount / $kwNonBlank)",
+            kwTranslatedCount >= kwNonBlank / 2
+        )
 
         // Negative false-positive check: instrumental / lyric-less "No Rush" by Mzade MUST invoke onNotFound
         val negLatch = CountDownLatch(1)
@@ -436,6 +503,227 @@ class DualLyricsAndroid14InstrumentedTest {
             "Instrumental Mzade - No Rush must NOT return wrong artist lyrics (got ${negLines.get().size} lines)",
             negNotFound.get() && negLines.get().isEmpty()
         )
+    }
+
+    @Test
+    fun liveDualSubtitlesAndAllToggleModes_zeroApiKey_onRealAndroid14() {
+        execShell("input keyevent KEYCODE_HOME")
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GEMINI_API_KEY, "")
+            .commit()
+        LyricsCacheDb(context).clearAll()
+        FloatingLyricsService.sessionPollingEnabled = false
+
+        val service = startServiceAutoAndWait()
+        val track = TrackInfo(
+            title = "Blinding Lights",
+            artist = "The Weeknd",
+            durationMs = 200_000L
+        )
+        MusicPlaybackBus.updatePlayback(
+            PlaybackSnapshot(
+                track = track,
+                isPlaying = true,
+                isBuffering = false,
+                positionMs = 30_000L,
+                playbackSpeed = 1.0f,
+                updatedAtElapsedMs = SystemClock.elapsedRealtime(),
+                sourcePackage = AutoSessionController.OFFICIAL_YT_MUSIC_PACKAGE
+            )
+        )
+
+        val dualReady = waitUntil(20_000L, stepMs = 100L) {
+            val ok = AtomicBoolean(false)
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                val orig = service.getDisplayedOriginalForTest().trim()
+                val tr = service.getDisplayedTurkishForTest().trim()
+                val origH = service.getTvOriginalHeightForTest()
+                val trH = service.getTvTurkishHeightForTest()
+                val containerH = service.getContainerHeightForTest()
+                ok.set(
+                    service.isContainerVisibleForTest() &&
+                        service.isOriginalViewVisibleForTest() &&
+                        service.isTurkishViewVisibleForTest() &&
+                        orig.isNotBlank() &&
+                        tr.isNotBlank() &&
+                        !orig.startsWith("~ ") &&
+                        !tr.startsWith("~ ") &&
+                        !tr.equals(orig, ignoreCase = true) &&
+                        origH > 0 &&
+                        trH > 0 &&
+                        containerH >= origH + trH
+                )
+            }
+            ok.get()
+        }
+        assertTrue(
+            "Dual subtitles (zero API key) did not render cleanly within 20s " +
+                "(lines=${service.getCurrentLinesCountForTest()}, " +
+                "orig='${service.getDisplayedOriginalForTest()}', " +
+                "tr='${service.getDisplayedTurkishForTest()}', " +
+                "origVis=${service.isOriginalViewVisibleForTest()}, " +
+                "trVis=${service.isTurkishViewVisibleForTest()}, " +
+                "origH=${service.getTvOriginalHeightForTest()}, " +
+                "trH=${service.getTvTurkishHeightForTest()}, " +
+                "containerH=${service.getContainerHeightForTest()})",
+            dualReady
+        )
+
+        waitUntil(1_000L, stepMs = 50L) {
+            service.getContainerAlphaForTest() > 0.9f && service.getWindowAlphaForTest() > 0.9f
+        }
+        Thread.sleep(250L)
+        saveScreenshot("screen_dual_overlay.png")
+
+        // Mode 2: Original only
+        OverlaySettingsStore.update(context) {
+            it.copy(showOriginalLyrics = true, showTranslatedLyrics = false)
+        }
+        assertTrue("Original-only mode should show only original line", waitUntil(3_000L) {
+            val ok = AtomicBoolean(false)
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                ok.set(service.isOriginalViewVisibleForTest() && !service.isTurkishViewVisibleForTest())
+            }
+            ok.get()
+        })
+
+        // Mode 3: Turkish only
+        OverlaySettingsStore.update(context) {
+            it.copy(showOriginalLyrics = false, showTranslatedLyrics = true)
+        }
+        assertTrue("Turkish-only mode should show only Turkish line", waitUntil(3_000L) {
+            val ok = AtomicBoolean(false)
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                ok.set(!service.isOriginalViewVisibleForTest() && service.isTurkishViewVisibleForTest())
+            }
+            ok.get()
+        })
+    }
+
+    @Test
+    fun mainActivityHomeAndSettings_togglesAndScreenshots_onRealAndroid14() {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GEMINI_API_KEY, "")
+            .commit()
+
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val intent = Intent(context, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        val activity: Activity = instrumentation.startActivitySync(intent)
+        try {
+            Thread.sleep(1_000L)
+            saveScreenshot("screen_home.png")
+
+            val origSwitchRef = AtomicReference<CompoundButton?>()
+            val trSwitchRef = AtomicReference<CompoundButton?>()
+            instrumentation.runOnMainSync {
+                origSwitchRef.set(
+                    findShownViewByContentDescription(activity.window.decorView, "Orijinal sözü göster")
+                        as? CompoundButton
+                )
+                trSwitchRef.set(
+                    findShownViewByContentDescription(activity.window.decorView, "Çeviriyi göster")
+                        as? CompoundButton
+                )
+            }
+            val origSwitch = origSwitchRef.get()
+            val trSwitch = trSwitchRef.get()
+            assertNotNull("Home original switch must exist with contentDescription", origSwitch)
+            assertNotNull("Home translation switch must exist with contentDescription", trSwitch)
+
+            // Toggle original OFF -> (false, true)
+            instrumentation.runOnMainSync { origSwitch!!.performClick() }
+            assertTrue("Toggling original OFF should leave translation ON", waitUntil(2_000L) {
+                val cfg = OverlaySettingsStore.get(context)
+                !cfg.showOriginalLyrics && cfg.showTranslatedLyrics
+            })
+
+            // Toggle translation OFF -> smart guard flips original ON -> (true, false)
+            instrumentation.runOnMainSync { trSwitch!!.performClick() }
+            assertTrue("Smart guard should flip original ON when translation turned OFF", waitUntil(2_000L) {
+                val cfg = OverlaySettingsStore.get(context)
+                cfg.showOriginalLyrics && !cfg.showTranslatedLyrics
+            })
+
+            // Restore both ON -> (true, true)
+            instrumentation.runOnMainSync { trSwitch!!.performClick() }
+            assertTrue("Restoring translation ON should enable dual mode", waitUntil(2_000L) {
+                val cfg = OverlaySettingsStore.get(context)
+                cfg.showOriginalLyrics && cfg.showTranslatedLyrics
+            })
+
+            // Open Settings screen
+            val settingsBtnRef = AtomicReference<View?>()
+            instrumentation.runOnMainSync {
+                settingsBtnRef.set(findShownViewByContentDescription(activity.window.decorView, "Ayarlar"))
+            }
+            val settingsBtn = settingsBtnRef.get()
+            assertNotNull("Settings button must exist with contentDescription 'Ayarlar'", settingsBtn)
+            instrumentation.runOnMainSync { settingsBtn!!.performClick() }
+
+            Thread.sleep(600L)
+            saveScreenshot("screen_settings.png")
+
+            val foundZeroKeyStatus = AtomicBoolean(false)
+            instrumentation.runOnMainSync {
+                foundZeroKeyStatus.set(
+                    containsShownText(
+                        activity.window.decorView,
+                        "Otomatik Türkçe çeviri aktif (API anahtarı gerekmez)"
+                    )
+                )
+            }
+            assertTrue(
+                "Settings must display zero-key automatic Turkish translation status",
+                foundZeroKeyStatus.get()
+            )
+        } finally {
+            instrumentation.runOnMainSync { activity.finish() }
+        }
+    }
+
+    private fun saveScreenshot(name: String) {
+        val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+        assertNotNull("uiAutomation.takeScreenshot() returned null for $name", bitmap)
+        val dir = context.getExternalFilesDir(null) ?: context.filesDir
+        if (!dir.exists()) dir.mkdirs()
+        val outFile = File(dir, name)
+        try {
+            FileOutputStream(outFile).use { fos ->
+                assertTrue("Bitmap.compress failed for $name", bitmap!!.compress(Bitmap.CompressFormat.PNG, 100, fos))
+                fos.flush()
+            }
+        } finally {
+            bitmap?.recycle()
+        }
+        assertTrue("Screenshot file missing or empty: ${outFile.absolutePath}", outFile.exists() && outFile.length() > 0L)
+        Log.i("DualLyricsTest", "Saved screenshot: ${outFile.absolutePath} (${outFile.length()} bytes)")
+    }
+
+    private fun findShownViewByContentDescription(root: View, description: String): View? {
+        if (!root.isShown) return null
+        if (root.contentDescription?.toString() == description) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val found = findShownViewByContentDescription(root.getChildAt(i), description)
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
+    private fun containsShownText(root: View, expectedSubstring: String): Boolean {
+        if (!root.isShown) return false
+        if (root is TextView && root.text?.toString()?.contains(expectedSubstring) == true) return true
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                if (containsShownText(root.getChildAt(i), expectedSubstring)) return true
+            }
+        }
+        return false
     }
 
     private fun startServiceAutoAndWait(): FloatingLyricsService {

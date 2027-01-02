@@ -136,6 +136,8 @@ class FloatingLyricsService : Service() {
     private var lastFetchMediaId: String? = null
     private var currentLines: List<LyricLine> = emptyList()
     private var isFetchingLyrics = false
+    private var lastFetchNeedTranslation = false
+    private var isCurrentTrackSynced = true
     private var trackLyricsNotFound = false
     private var trackNotFoundAtElapsedMs: Long? = null
     private var retriedWithEnrichedMetadata = false
@@ -183,6 +185,21 @@ class FloatingLyricsService : Service() {
 
     internal fun getDisplayedTurkishForTest(): String =
         if (::tvTurkish.isInitialized && tvTurkish.visibility == View.VISIBLE) tvTurkish.text?.toString().orEmpty() else ""
+
+    internal fun getTvOriginalHeightForTest(): Int =
+        if (::tvOriginal.isInitialized) tvOriginal.height else 0
+
+    internal fun getTvTurkishHeightForTest(): Int =
+        if (::tvTurkish.isInitialized) tvTurkish.height else 0
+
+    internal fun getContainerHeightForTest(): Int =
+        if (::container.isInitialized) container.height else 0
+
+    internal fun isOriginalViewVisibleForTest(): Boolean =
+        ::tvOriginal.isInitialized && tvOriginal.visibility == View.VISIBLE && tvOriginal.isShown
+
+    internal fun isTurkishViewVisibleForTest(): Boolean =
+        ::tvTurkish.isInitialized && tvTurkish.visibility == View.VISIBLE && tvTurkish.isShown
 
     internal fun isDockedForTest(): Boolean = isDocked
 
@@ -363,14 +380,18 @@ class FloatingLyricsService : Service() {
 
         container = FrameLayout(this).apply {
             minimumHeight = overlayHeightPx
+            clipChildren = false
+            clipToPadding = false
         }
 
         lyricsColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
             val padH = (16 * density).toInt()
-            val padTop = (18 * density).toInt()
-            val padBottom = (10 * density).toInt()
+            val padTop = (20 * density).toInt()
+            val padBottom = (12 * density).toInt()
             setPadding(padH, padTop, padH, padBottom)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -401,7 +422,7 @@ class FloatingLyricsService : Service() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = (2 * density).toInt()
+                topMargin = (4 * density).toInt()
             }
         }
 
@@ -546,7 +567,7 @@ class FloatingLyricsService : Service() {
 
         dockTabView = FrameLayout(this).apply {
             background = dockTabBackground
-            visibility = View.GONE
+            visibility = View.INVISIBLE
             addView(inner)
         }
 
@@ -1612,8 +1633,22 @@ class FloatingLyricsService : Service() {
     private fun observeSettings() {
         scope.launch {
             OverlaySettingsStore.configFlow.collect { cfg ->
+                val translationTurnedOn = !currentConfig.showTranslatedLyrics && cfg.showTranslatedLyrics
                 currentConfig = cfg
                 applyConfigToViews(cfg)
+                val activeTrack = MusicPlaybackBus.state.value.track
+                val needsRefetch = (!isFetchingLyrics &&
+                    currentLines.any { it.original.isNotBlank() } &&
+                    currentLines.none { !it.turkish.isNullOrBlank() }) ||
+                    (isFetchingLyrics && !lastFetchNeedTranslation)
+                if (translationTurnedOn &&
+                    cfg.showTranslatedLyrics &&
+                    activeTrack != null &&
+                    activeTrack.cacheKey == currentTrackKey &&
+                    needsRefetch
+                ) {
+                    scheduleTrackFetch(activeTrack)
+                }
                 refreshRenderedState(force = true)
             }
         }
@@ -1639,6 +1674,8 @@ class FloatingLyricsService : Service() {
                         lastFetchMediaId = null
                         currentLines = emptyList()
                         isFetchingLyrics = false
+                        lastFetchNeedTranslation = false
+                        isCurrentTrackSynced = true
                         trackLyricsNotFound = false
                         trackNotFoundAtElapsedMs = null
                         retriedWithEnrichedMetadata = false
@@ -1661,6 +1698,8 @@ class FloatingLyricsService : Service() {
                     lastFetchMediaId = null
                     currentLines = emptyList()
                     isFetchingLyrics = true
+                    lastFetchNeedTranslation = currentConfig.showTranslatedLyrics
+                    isCurrentTrackSynced = true
                     trackLyricsNotFound = false
                     trackNotFoundAtElapsedMs = null
                     retriedWithEnrichedMetadata = false
@@ -1716,10 +1755,13 @@ class FloatingLyricsService : Service() {
         fetchJob?.cancel()
         val expectedKey = track.cacheKey
         isFetchingLyrics = true
+        lastFetchNeedTranslation = currentConfig.showTranslatedLyrics
         pendingFetchJob = scope.launch {
             delay(TRACK_FETCH_DEBOUNCE_MS)
             val latestTrack = MusicPlaybackBus.state.value.track
                 ?.takeIf { it.cacheKey == expectedKey } ?: track
+            val fetchNeedTranslation = currentConfig.showTranslatedLyrics
+            lastFetchNeedTranslation = fetchNeedTranslation
             lastFetchDurationMs = latestTrack.durationMs
             lastFetchMediaId = latestTrack.mediaId
 
@@ -1760,6 +1802,15 @@ class FloatingLyricsService : Service() {
                                     trackLyricsNotFound = true
                                     trackNotFoundAtElapsedMs = SystemClock.elapsedRealtime()
                                     scheduleNotFoundRetry(latestTrack)
+                                    refreshRenderedState(force = true)
+                                }
+                            }
+                        },
+                        needTranslation = fetchNeedTranslation,
+                        onSyncStatus = { synced ->
+                            launch(Dispatchers.Main) {
+                                if (currentTrackKey == expectedKey) {
+                                    isCurrentTrackSynced = synced
                                     refreshRenderedState(force = true)
                                 }
                             }
@@ -1853,14 +1904,14 @@ class FloatingLyricsService : Service() {
         val track = snap.track
         var alphaMult = 1.0f
         var nextLineText = ""
-        val displayState = when {
+        var isActualLyricLine = false
+        val rawDisplayState = when {
             track == null -> {
                 if (isManualPreview || isEditChromeVisible) {
                     LyricSyncEngine.computeDisplayState(
                         line = LyricLine(0L, SAMPLE_EN, SAMPLE_TR),
-                        scaleFactor = scaleFactor,
-                        displayMode = currentConfig.displayMode,
-                        compactThreshold = OverlayGeometry.COMPACT_SCALE_THRESHOLD
+                        showOriginal = currentConfig.showOriginalLyrics,
+                        showTranslation = currentConfig.showTranslatedLyrics
                     )
                 } else {
                     LyricSyncEngine.EMPTY
@@ -1914,26 +1965,48 @@ class FloatingLyricsService : Service() {
                     )
                 } else {
                     if (currentConfig.showNextLinePreview) {
+                        val turkishOnly = !currentConfig.showOriginalLyrics && currentConfig.showTranslatedLyrics
                         for (j in (idx + 1) until currentLines.size) {
-                            val candidate = currentLines[j].original.trim()
+                            val candidate = if (turkishOnly) {
+                                currentLines[j].turkish?.trim().orEmpty()
+                            } else {
+                                currentLines[j].original.trim()
+                            }
                             if (candidate.isNotEmpty()) {
                                 nextLineText = candidate
                                 break
                             }
                         }
                     }
+                    isActualLyricLine = true
                     LyricSyncEngine.computeDisplayState(
                         line = currentLines[idx],
-                        scaleFactor = scaleFactor,
-                        displayMode = currentConfig.displayMode,
-                        compactThreshold = OverlayGeometry.COMPACT_SCALE_THRESHOLD
+                        showOriginal = currentConfig.showOriginalLyrics,
+                        showTranslation = currentConfig.showTranslatedLyrics
                     )
                 }
             }
         }
 
+        val displayState = if (isActualLyricLine && !isCurrentTrackSynced && !rawDisplayState.isEmpty) {
+            when {
+                rawDisplayState.showOriginal &&
+                    rawDisplayState.originalText.isNotBlank() &&
+                    !rawDisplayState.originalText.startsWith("~ ") ->
+                    rawDisplayState.copy(originalText = "~ ${rawDisplayState.originalText}")
+                !rawDisplayState.showOriginal &&
+                    rawDisplayState.showTurkish &&
+                    rawDisplayState.turkishText.isNotBlank() &&
+                    !rawDisplayState.turkishText.startsWith("~ ") ->
+                    rawDisplayState.copy(turkishText = "~ ${rawDisplayState.turkishText}")
+                else -> rawDisplayState
+            }
+        } else {
+            rawDisplayState
+        }
+
         val displayKey = "${displayState.showOriginal}|${displayState.originalText}|" +
-            "${displayState.showTurkish}|${displayState.turkishText}|$nextLineText|$alphaMult"
+            "${displayState.showTurkish}|${displayState.turkishText}|$nextLineText|$alphaMult|$isCurrentTrackSynced"
         if (!force && displayKey == lastDisplayKey) return
 
         val changedText = displayKey != lastDisplayKey
@@ -1958,10 +2031,19 @@ class FloatingLyricsService : Service() {
         val nextAlpha = currentConfig.textOpacity * 0.45f * alphaMult
         val slidePx = 7f * density
 
+        val origChanged = state.showOriginal &&
+            (tvOriginal.visibility != View.VISIBLE || tvOriginal.text?.toString() != state.originalText)
+        val trChanged = state.showTurkish &&
+            (tvTurkish.visibility != View.VISIBLE || tvTurkish.text?.toString() != state.turkishText)
+        val showNext = nextLineText.isNotEmpty() && !state.isEmpty
+        val nextChanged = showNext &&
+            (tvNextLine.visibility != View.VISIBLE || tvNextLine.text?.toString() != nextLineText)
+
         if (state.showOriginal) {
             tvOriginal.text = state.originalText
             tvOriginal.visibility = View.VISIBLE
         } else {
+            tvOriginal.animate().cancel()
             tvOriginal.visibility = View.GONE
         }
 
@@ -1969,46 +2051,62 @@ class FloatingLyricsService : Service() {
             tvTurkish.text = state.turkishText
             tvTurkish.visibility = View.VISIBLE
         } else {
+            tvTurkish.animate().cancel()
             tvTurkish.visibility = View.GONE
         }
 
-        if (nextLineText.isNotEmpty() && !state.isEmpty) {
+        if (showNext) {
             tvNextLine.text = nextLineText
             tvNextLine.visibility = View.VISIBLE
         } else {
+            tvNextLine.animate().cancel()
             tvNextLine.visibility = View.GONE
         }
 
         if (animate) {
             if (state.showOriginal) {
                 tvOriginal.animate().cancel()
-                tvOriginal.translationY = slidePx
-                tvOriginal.alpha = targetAlpha * 0.25f
-                tvOriginal.animate()
-                    .translationY(0f)
-                    .alpha(targetAlpha)
-                    .setDuration(170L)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
+                if (origChanged) {
+                    tvOriginal.translationY = slidePx
+                    tvOriginal.alpha = targetAlpha * 0.25f
+                    tvOriginal.animate()
+                        .translationY(0f)
+                        .alpha(targetAlpha)
+                        .setDuration(170L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                } else {
+                    tvOriginal.translationY = 0f
+                    tvOriginal.alpha = targetAlpha
+                }
             }
             if (state.showTurkish) {
                 tvTurkish.animate().cancel()
-                tvTurkish.translationY = slidePx
-                tvTurkish.alpha = targetAlpha * 0.25f
-                tvTurkish.animate()
-                    .translationY(0f)
-                    .alpha(targetAlpha)
-                    .setDuration(170L)
-                    .setInterpolator(DecelerateInterpolator())
-                    .start()
+                if (trChanged) {
+                    tvTurkish.translationY = slidePx
+                    tvTurkish.alpha = targetAlpha * 0.25f
+                    tvTurkish.animate()
+                        .translationY(0f)
+                        .alpha(targetAlpha)
+                        .setDuration(170L)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                } else {
+                    tvTurkish.translationY = 0f
+                    tvTurkish.alpha = targetAlpha
+                }
             }
-            if (nextLineText.isNotEmpty() && !state.isEmpty) {
+            if (showNext) {
                 tvNextLine.animate().cancel()
-                tvNextLine.alpha = nextAlpha * 0.2f
-                tvNextLine.animate()
-                    .alpha(nextAlpha)
-                    .setDuration(190L)
-                    .start()
+                if (nextChanged) {
+                    tvNextLine.alpha = nextAlpha * 0.2f
+                    tvNextLine.animate()
+                        .alpha(nextAlpha)
+                        .setDuration(190L)
+                        .start()
+                } else {
+                    tvNextLine.alpha = nextAlpha
+                }
             }
         } else {
             if (state.showOriginal) {
@@ -2021,7 +2119,7 @@ class FloatingLyricsService : Service() {
                 tvTurkish.translationY = 0f
                 tvTurkish.alpha = targetAlpha
             }
-            if (nextLineText.isNotEmpty() && !state.isEmpty) {
+            if (showNext) {
                 tvNextLine.animate().cancel()
                 tvNextLine.alpha = nextAlpha
             }

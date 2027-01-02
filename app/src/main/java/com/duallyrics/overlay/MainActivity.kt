@@ -23,6 +23,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.Log
 import android.util.TypedValue
@@ -65,7 +66,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "DualLyricsMain"
 
-        private val COLOR_BG = Color.parseColor("#0F0F14")
+        private val COLOR_BG = Color.parseColor("#0D0D14")
         private val COLOR_CARD = Color.parseColor("#181822")
         private val COLOR_SURFACE_ALT = Color.parseColor("#232332")
         private val COLOR_STROKE = Color.parseColor("#1EFFFFFF")
@@ -74,11 +75,16 @@ class MainActivity : AppCompatActivity() {
         private val COLOR_GOLD_STROKE = Color.parseColor("#55FFE082")
         private val COLOR_TEXT_PRIMARY = Color.WHITE
         private val COLOR_TEXT_SECONDARY = Color.parseColor("#A8A8BC")
-        private val COLOR_TEXT_MUTED = Color.parseColor("#6E6E82")
+        private val COLOR_TEXT_MUTED = Color.parseColor("#8A8AA0")
         private val COLOR_GREEN = Color.parseColor("#81C784")
         private val COLOR_AMBER = Color.parseColor("#FFD54F")
         private val COLOR_DANGER = Color.parseColor("#EF9A9A")
         private val COLOR_ON_GOLD = Color.parseColor("#121218")
+
+        private const val PREVIEW_EN = "I can't feel my face when I'm with you"
+        private const val PREVIEW_TR = "Seninleyken kendimden geçiyorum"
+        private const val PREVIEW_NEXT_EN = "And I know she'll be the death of me"
+        private const val PREVIEW_NEXT_TR = "Ve biliyorum ki benim sonum olacak"
 
         private val TRANSLATION_COLORS = listOf(
             "#FFE082",
@@ -122,16 +128,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusDot: View
     private lateinit var statusText: TextView
     private lateinit var statusSubtitle: TextView
+    private lateinit var homeOriginalSwitch: SwitchMaterial
+    private lateinit var homeTranslatedSwitch: SwitchMaterial
     private lateinit var btnPrimary: TextView
     private lateinit var btnStop: TextView
     private lateinit var runningTip: TextView
 
     // Settings views
+    private lateinit var previewOriginalView: HaloTextView
+    private lateinit var previewTurkishView: HaloTextView
+    private lateinit var previewNextLineView: HaloTextView
+    private lateinit var settingsOriginalSwitch: SwitchMaterial
+    private lateinit var settingsTranslatedSwitch: SwitchMaterial
     private val swatchViews = LinkedHashMap<String, View>()
     private lateinit var opacityValueText: TextView
     private lateinit var opacitySeekBar: SeekBar
     private val haloButtons = LinkedHashMap<HaloStrength, TextView>()
-    private val modeButtons = LinkedHashMap<DisplayMode, TextView>()
     private lateinit var nextLineSwitch: SwitchMaterial
 
     private lateinit var autoStartSwitch: SwitchMaterial
@@ -144,6 +156,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var autoLockSwitch: SwitchMaterial
     private lateinit var btnBatteryOpt: TextView
 
+    private lateinit var translationStatusText: TextView
     private lateinit var apiKeyInput: EditText
     private lateinit var apiEyeButton: ImageButton
     private lateinit var btnClearCache: TextView
@@ -220,6 +233,9 @@ class MainActivity : AppCompatActivity() {
         updatePermissionsCard()
         updateHomeControls()
         refreshCacheCount()
+        if (::apiKeyInput.isInitialized) {
+            updateTranslationStatus(apiKeyInput.text?.toString().orEmpty())
+        }
 
         val pending = pendingInstallUpdate
         if (pending != null) {
@@ -322,9 +338,9 @@ class MainActivity : AppCompatActivity() {
             contentDescription = "Ayarlar"
             setImageDrawable(createGearDrawable(COLOR_TEXT_SECONDARY))
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(11), dp(11), dp(11), dp(11))
             background = circleDrawable(COLOR_CARD, COLOR_STROKE, dp(1))
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener { showSettingsScreen() }
         }
 
@@ -375,8 +391,9 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
+            minHeight = dp(44)
             setPadding(dp(16), dp(9), dp(16), dp(9))
-            background = roundedRect(COLOR_GOLD, dp(20).toFloat())
+            background = roundedRect(COLOR_GOLD, dp(22).toFloat())
             setOnClickListener {
                 availableUpdate?.let { triggerUpdateInstall(it) }
             }
@@ -462,6 +479,48 @@ class MainActivity : AppCompatActivity() {
         statusPill.addView(statusDot)
         statusPill.addView(statusText)
 
+        statusSubtitle = TextView(this).apply {
+            text = "Çift altyazı · YouTube Music çalınca otomatik açılır"
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            gravity = Gravity.CENTER
+            visibility = View.VISIBLE
+            layoutParams = matchWrap(topDp = 10)
+        }
+
+        val homeToggleCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            background = roundedRect(COLOR_SURFACE_ALT, dp(16).toFloat(), COLOR_STROKE, dp(1))
+            layoutParams = matchWrap(topDp = 18)
+        }
+
+        homeOriginalSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                val updated = OverlaySettingsStore.update(this@MainActivity) {
+                    it.withOriginalToggle(checked)
+                }
+                bindConfig(updated)
+            }
+        }.apply {
+            contentDescription = "Orijinal sözü göster"
+        }
+
+        homeTranslatedSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                val updated = OverlaySettingsStore.update(this@MainActivity) {
+                    it.withTranslatedToggle(checked)
+                }
+                bindConfig(updated)
+            }
+        }.apply {
+            contentDescription = "Çeviriyi göster"
+        }
+
+        homeToggleCard.addView(switchRow("Orijinal sözü göster", homeOriginalSwitch))
+        homeToggleCard.addView(dividerLine())
+        homeToggleCard.addView(switchRow("Çeviriyi göster (Türkçe)", homeTranslatedSwitch))
+
         btnPrimary = TextView(this).apply {
             text = "Altyazıyı Başlat"
             setTextColor(COLOR_ON_GOLD)
@@ -472,7 +531,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(56)
-            ).apply { topMargin = dp(22) }
+            ).apply { topMargin = dp(18) }
             setOnClickListener { onPrimaryActionClick() }
         }
 
@@ -491,17 +550,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { sendServiceAction(FloatingLyricsService.ACTION_STOP) }
         }
 
-        statusSubtitle = TextView(this).apply {
-            text = "YouTube Music çalınca otomatik açılır"
-            setTextColor(COLOR_TEXT_SECONDARY)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            layoutParams = matchWrap(topDp = 10)
-        }
-
         controlCard.addView(statusPill)
         controlCard.addView(statusSubtitle)
+        controlCard.addView(homeToggleCard)
         controlCard.addView(btnPrimary)
         controlCard.addView(btnStop)
         content.addView(controlCard)
@@ -540,7 +591,8 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), dp(8), dp(12))
+            minimumHeight = dp(48)
+            setPadding(0, dp(6), dp(12), dp(10))
             setOnClickListener { showHomeScreen() }
         }
 
@@ -565,6 +617,104 @@ class MainActivity : AppCompatActivity() {
         content.addView(sectionTitle("Görünüm", topDp = 8))
         val appearanceCard = settingsCard()
 
+        val previewCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            minimumHeight = dp(86)
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(12), dp(14), dp(12), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#CC1E2030"), Color.parseColor("#CC0A0A12"))
+            ).apply {
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), COLOR_STROKE)
+            }
+            layoutParams = matchWrap(bottomDp = 14)
+        }
+
+        previewOriginalView = HaloTextView(this).apply {
+            text = PREVIEW_EN
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        previewTurkishView = HaloTextView(this).apply {
+            text = PREVIEW_TR
+            gravity = Gravity.CENTER
+            setTextColor(COLOR_GOLD)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+        }
+
+        previewNextLineView = HaloTextView(this).apply {
+            text = PREVIEW_NEXT_EN
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(3) }
+        }
+
+        previewCard.addView(previewOriginalView)
+        previewCard.addView(previewTurkishView)
+        previewCard.addView(previewNextLineView)
+        appearanceCard.addView(previewCard)
+
+        settingsOriginalSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                val updated = OverlaySettingsStore.update(this@MainActivity) {
+                    it.withOriginalToggle(checked)
+                }
+                bindConfig(updated)
+            }
+        }.apply {
+            contentDescription = "Orijinal sözü göster"
+        }
+
+        settingsTranslatedSwitch = createStyledSwitch { checked ->
+            if (!isBindingConfig) {
+                val updated = OverlaySettingsStore.update(this@MainActivity) {
+                    it.withTranslatedToggle(checked)
+                }
+                bindConfig(updated)
+            }
+        }.apply {
+            contentDescription = "Çeviriyi göster"
+        }
+
+        appearanceCard.addView(switchRow("Orijinal sözü göster", settingsOriginalSwitch))
+        appearanceCard.addView(dividerLine())
+        appearanceCard.addView(switchRow("Çeviriyi göster (Türkçe)", settingsTranslatedSwitch))
+
+        appearanceCard.addView(dividerLine().apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply { topMargin = dp(4); bottomMargin = dp(14) }
+        })
+
         appearanceCard.addView(fieldLabel("Çeviri Rengi"))
         val swatchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -573,7 +723,7 @@ class MainActivity : AppCompatActivity() {
         }
         for (hex in TRANSLATION_COLORS) {
             val container = FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(12) }
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(10) }
                 setOnClickListener {
                     OverlaySettingsStore.update(this@MainActivity) {
                         it.copy(translationColorHex = hex)
@@ -609,10 +759,11 @@ class MainActivity : AppCompatActivity() {
 
         opacitySeekBar = SeekBar(this).apply {
             max = 50
+            minimumHeight = dp(44)
             progressTintList = ColorStateList.valueOf(COLOR_GOLD)
             thumbTintList = ColorStateList.valueOf(COLOR_GOLD)
             progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#33FFFFFF"))
-            layoutParams = matchWrap(topDp = 6, bottomDp = 16)
+            layoutParams = matchWrap(topDp = 2, bottomDp = 12)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     val percent = (50 + progress).coerceIn(50, 100)
@@ -632,7 +783,7 @@ class MainActivity : AppCompatActivity() {
 
         appearanceCard.addView(fieldLabel("Koyu Hare"))
         val haloRow = segmentedContainer().apply {
-            layoutParams = matchWrap(topDp = 8, bottomDp = 16)
+            layoutParams = matchWrap(topDp = 8)
         }
         listOf(
             HaloStrength.LIGHT to "Hafif",
@@ -649,30 +800,11 @@ class MainActivity : AppCompatActivity() {
         }
         appearanceCard.addView(haloRow)
 
-        appearanceCard.addView(fieldLabel("Altyazı Modu"))
-        val modeRow = segmentedContainer().apply {
-            layoutParams = matchWrap(topDp = 8)
-        }
-        listOf(
-            DisplayMode.AUTO to "Boyuta Göre",
-            DisplayMode.DUAL_ONLY to "Çift Satır",
-            DisplayMode.TURKISH_ONLY to "Sadece TR"
-        ).forEach { (mode, label) ->
-            val btn = segmentButton(label) {
-                OverlaySettingsStore.update(this@MainActivity) {
-                    it.copy(displayMode = mode)
-                }
-            }
-            modeButtons[mode] = btn
-            modeRow.addView(btn)
-        }
-        appearanceCard.addView(modeRow)
-
         appearanceCard.addView(dividerLine().apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(1)
-            ).apply { topMargin = dp(14); bottomMargin = dp(10) }
+            ).apply { topMargin = dp(16); bottomMargin = dp(6) }
         })
 
         nextLineSwitch = createStyledSwitch { checked ->
@@ -737,6 +869,8 @@ class MainActivity : AppCompatActivity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.CENTER
+                minHeight = dp(44)
+                minWidth = dp(56)
                 setPadding(dp(14), dp(8), dp(14), dp(8))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -817,6 +951,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             visibility = View.GONE
+            minHeight = dp(44)
             setPadding(dp(14), dp(11), dp(14), dp(11))
             background = roundedRect(COLOR_GOLD_DIM_BG, dp(12).toFloat(), COLOR_GOLD_STROKE, dp(1))
             layoutParams = matchWrap(topDp = 2, bottomDp = 8)
@@ -835,6 +970,7 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
+            minHeight = dp(44)
             setPadding(dp(14), dp(11), dp(14), dp(11))
             background = roundedRect(COLOR_SURFACE_ALT, dp(12).toFloat(), COLOR_STROKE, dp(1))
             layoutParams = matchWrap(topDp = 4)
@@ -846,7 +982,19 @@ class MainActivity : AppCompatActivity() {
         // Section 3: Çeviri & Önbellek
         content.addView(sectionTitle("Çeviri & Önbellek", topDp = 18))
         val translationCard = settingsCard()
-        translationCard.addView(fieldLabel("Gemini API Anahtarı"))
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val initialApiKey = prefs.getString(KEY_GEMINI_API_KEY, "").orEmpty()
+
+        translationStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = roundedRect(COLOR_SURFACE_ALT, dp(12).toFloat(), COLOR_STROKE, dp(1))
+            layoutParams = matchWrap(bottomDp = 14)
+        }
+        translationCard.addView(translationStatusText)
+
+        translationCard.addView(fieldLabel("Gemini API Anahtarı (İsteğe Bağlı · Daha doğal AI çeviri)"))
 
         val keyBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -856,34 +1004,37 @@ class MainActivity : AppCompatActivity() {
             layoutParams = matchWrap(topDp = 8)
         }
 
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         apiKeyInput = EditText(this).apply {
             hint = "AIza..."
             setHintTextColor(COLOR_TEXT_MUTED)
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             background = null
+            minHeight = dp(44)
             maxLines = 1
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString(KEY_GEMINI_API_KEY, ""))
+            setText(initialApiKey)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
-                    persistApiKey(s?.toString().orEmpty())
+                    val value = s?.toString().orEmpty()
+                    persistApiKey(value)
+                    updateTranslationStatus(value)
                 }
             })
         }
+        updateTranslationStatus(initialApiKey)
 
         apiEyeButton = ImageButton(this).apply {
             contentDescription = "Anahtarı göster"
             setImageDrawable(createEyeDrawable(visible = false, color = COLOR_TEXT_SECONDARY))
             background = null
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setOnClickListener { toggleApiKeyVisibility() }
         }
 
@@ -895,7 +1046,9 @@ class MainActivity : AppCompatActivity() {
             text = "Ücretsiz API anahtarı al →"
             setTextColor(COLOR_GOLD)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(dp(2), dp(10), dp(2), dp(12))
+            gravity = Gravity.CENTER_VERTICAL
+            minHeight = dp(44)
+            setPadding(dp(2), dp(8), dp(2), dp(8))
             setOnClickListener {
                 openExternalIntent(
                     Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")),
@@ -911,9 +1064,10 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
+            minHeight = dp(44)
             setPadding(dp(14), dp(11), dp(14), dp(11))
             background = roundedRect(COLOR_SURFACE_ALT, dp(12).toFloat(), COLOR_STROKE, dp(1))
-            layoutParams = matchWrap()
+            layoutParams = matchWrap(topDp = 4)
             setOnClickListener {
                 lifecycleScope.launch {
                     withContext(Dispatchers.IO) {
@@ -941,7 +1095,9 @@ class MainActivity : AppCompatActivity() {
             setTextColor(COLOR_TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
         }
 
         btnCheckUpdate = TextView(this).apply {
@@ -950,6 +1106,7 @@ class MainActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
+            minHeight = dp(44)
             setPadding(dp(14), dp(9), dp(14), dp(9))
             background = roundedRect(COLOR_GOLD, dp(14).toFloat())
             setOnClickListener { checkForUpdate(silent = false) }
@@ -974,6 +1131,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
             visibility = View.GONE
+            minHeight = dp(44)
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = roundedRect(COLOR_GOLD, dp(12).toFloat())
             layoutParams = matchWrap(topDp = 10)
@@ -995,6 +1153,7 @@ class MainActivity : AppCompatActivity() {
         settingsScreen.visibility = View.VISIBLE
         settingsScreen.scrollTo(0, 0)
         refreshCacheCount()
+        updateTranslationStatus(apiKeyInput.text?.toString().orEmpty())
     }
 
     private fun showHomeScreen() {
@@ -1009,6 +1168,19 @@ class MainActivity : AppCompatActivity() {
     private fun bindConfig(config: OverlayConfig) {
         isBindingConfig = true
         try {
+            if (homeOriginalSwitch.isChecked != config.showOriginalLyrics) {
+                homeOriginalSwitch.isChecked = config.showOriginalLyrics
+            }
+            if (homeTranslatedSwitch.isChecked != config.showTranslatedLyrics) {
+                homeTranslatedSwitch.isChecked = config.showTranslatedLyrics
+            }
+            if (settingsOriginalSwitch.isChecked != config.showOriginalLyrics) {
+                settingsOriginalSwitch.isChecked = config.showOriginalLyrics
+            }
+            if (settingsTranslatedSwitch.isChecked != config.showTranslatedLyrics) {
+                settingsTranslatedSwitch.isChecked = config.showTranslatedLyrics
+            }
+
             val activeHex = config.translationColorHex.uppercase(Locale.US)
             swatchViews.forEach { (hex, container) ->
                 val selected = hex.uppercase(Locale.US) == activeHex
@@ -1020,15 +1192,43 @@ class MainActivity : AppCompatActivity() {
             }
 
             val opacityPercent = (config.textOpacity * 100f).roundToInt().coerceIn(50, 100)
-            opacitySeekBar.progress = opacityPercent - 50
+            val targetProgress = opacityPercent - 50
+            if (opacitySeekBar.progress != targetProgress) {
+                opacitySeekBar.progress = targetProgress
+            }
             opacityValueText.text = "%$opacityPercent"
 
             haloButtons.forEach { (strength, btn) ->
                 styleSegmentButton(btn, strength == config.haloStrength)
             }
 
-            modeButtons.forEach { (mode, btn) ->
-                styleSegmentButton(btn, mode == config.displayMode)
+            val previewState = LyricSyncEngine.computeDisplayState(
+                line = LyricLine(0L, PREVIEW_EN, PREVIEW_TR),
+                showOriginal = config.showOriginalLyrics,
+                showTranslation = config.showTranslatedLyrics
+            )
+            previewOriginalView.visibility = if (previewState.showOriginal) View.VISIBLE else View.GONE
+            previewOriginalView.text = previewState.originalText
+            previewOriginalView.alpha = config.textOpacity
+            previewOriginalView.applyHaloStrength(config.haloStrength)
+
+            previewTurkishView.visibility = if (previewState.showTurkish) View.VISIBLE else View.GONE
+            previewTurkishView.text = previewState.turkishText
+            previewTurkishView.setTextColor(parseColorSafe(activeHex, "#FFE082"))
+            previewTurkishView.alpha = config.textOpacity
+            previewTurkishView.applyHaloStrength(config.haloStrength)
+
+            if (config.showNextLinePreview) {
+                previewNextLineView.text = if (!config.showOriginalLyrics && config.showTranslatedLyrics) {
+                    PREVIEW_NEXT_TR
+                } else {
+                    PREVIEW_NEXT_EN
+                }
+                previewNextLineView.alpha = config.textOpacity * 0.45f
+                previewNextLineView.applyHaloStrength(config.haloStrength)
+                previewNextLineView.visibility = View.VISIBLE
+            } else {
+                previewNextLineView.visibility = View.GONE
             }
 
             nextLineSwitch.isChecked = config.showNextLinePreview
@@ -1050,6 +1250,7 @@ class MainActivity : AppCompatActivity() {
 
             syncValueText.text = formatSyncOffset(config.syncOffsetMs)
             autoLockSwitch.isChecked = config.autoLockOnUndock
+            updateHomeControls()
         } finally {
             isBindingConfig = false
         }
@@ -1149,13 +1350,24 @@ class MainActivity : AppCompatActivity() {
             else -> Triple(COLOR_AMBER, "Aktif · Açık", "Sabitle")
         }
 
+        val modeLabel = when {
+            config.showOriginalLyrics && config.showTranslatedLyrics -> "Çift altyazı"
+            config.showOriginalLyrics -> "Sadece orijinal"
+            else -> "Sadece Türkçe"
+        }
+        val subtitleTail = when {
+            running && docked -> "Kenarda gizli · Dokunarak aç"
+            running && locked -> "Dokunmalar arkaya geçiyor"
+            running -> "Taşı veya sabitle"
+            permsReady && config.autoStartOnYouTubeMusic -> "YouTube Music çalınca otomatik açılır"
+            !permsReady -> "Başlamak için izinleri ver"
+            else -> "Manuel başlatmaya hazır"
+        }
+
         statusDot.background = circleDrawable(dotColor)
         statusText.text = label
-        statusSubtitle.visibility = if (!running && permsReady && config.autoStartOnYouTubeMusic) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
+        statusSubtitle.text = "$modeLabel · $subtitleTail"
+        statusSubtitle.visibility = View.VISIBLE
         btnPrimary.text = primaryText
         btnStop.visibility = if (running) View.VISIBLE else View.GONE
         runningTip.visibility = if (running) View.VISIBLE else View.INVISIBLE
@@ -1209,6 +1421,7 @@ class MainActivity : AppCompatActivity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
                 setPadding(dp(12), dp(11), dp(12), dp(11))
                 background = roundedRect(COLOR_SURFACE_ALT, dp(12).toFloat())
                 layoutParams = matchWrap(topDp = if (idx == 0) 2 else 8)
@@ -1395,6 +1608,26 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
+    private fun updateTranslationStatus(rawKey: String) {
+        if (!::translationStatusText.isInitialized) return
+        val hasKey = rawKey.trim().isNotEmpty()
+        translationStatusText.text = if (hasKey) {
+            "● Gemini AI çeviri aktif (hata durumunda otomatik yedek)"
+        } else {
+            "● Otomatik Türkçe çeviri aktif (API anahtarı gerekmez)"
+        }
+        translationStatusText.setTextColor(if (hasKey) COLOR_GOLD else COLOR_GREEN)
+    }
+
+    private fun parseColorSafe(hex: String, fallbackHex: String): Int {
+        return try {
+            Color.parseColor(hex)
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Invalid color hex: $hex", e)
+            Color.parseColor(fallbackHex)
+        }
+    }
+
     private fun canInstallPackages(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             packageManager.canRequestPackageInstalls()
@@ -1476,6 +1709,7 @@ class MainActivity : AppCompatActivity() {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         gravity = Gravity.CENTER
+        minHeight = dp(44)
         setPadding(dp(6), dp(9), dp(6), dp(9))
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         setOnClickListener { onClick() }
@@ -1509,6 +1743,8 @@ class MainActivity : AppCompatActivity() {
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(0, dp(4), 0, dp(4))
             addView(
                 fieldLabel(label).apply {
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1526,7 +1762,7 @@ class MainActivity : AppCompatActivity() {
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         gravity = Gravity.CENTER
         background = circleDrawable(COLOR_SURFACE_ALT, COLOR_STROKE, dp(1))
-        layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
         setOnClickListener { onClick() }
     }
 

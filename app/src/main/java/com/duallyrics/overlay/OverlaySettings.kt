@@ -21,12 +21,30 @@ data class OverlayConfig(
     val autoStartOnYouTubeMusic: Boolean = true,
     val onlyYouTubeMusic: Boolean = true,
     val ghostTouchThroughByDefault: Boolean = false,
-    val showNextLinePreview: Boolean = false
-)
+    val showNextLinePreview: Boolean = false,
+    val showOriginalLyrics: Boolean = true,
+    val showTranslatedLyrics: Boolean = true
+) {
+    fun withOriginalToggle(enabled: Boolean): OverlayConfig {
+        return when {
+            enabled -> copy(showOriginalLyrics = true)
+            !showTranslatedLyrics -> copy(showOriginalLyrics = false, showTranslatedLyrics = true)
+            else -> copy(showOriginalLyrics = false)
+        }
+    }
+
+    fun withTranslatedToggle(enabled: Boolean): OverlayConfig {
+        return when {
+            enabled -> copy(showTranslatedLyrics = true)
+            !showOriginalLyrics -> copy(showOriginalLyrics = true, showTranslatedLyrics = false)
+            else -> copy(showTranslatedLyrics = false)
+        }
+    }
+}
 
 object OverlaySettingsStore {
     private const val KEY_CONFIG_SCHEMA_VERSION = "cfg_schema_ver"
-    private const val CURRENT_SCHEMA_VERSION = 2
+    private const val CURRENT_SCHEMA_VERSION = 3
 
     private const val KEY_TRANSLATION_COLOR = "cfg_translation_color_hex"
     private const val KEY_TEXT_OPACITY = "cfg_text_opacity"
@@ -40,6 +58,8 @@ object OverlaySettingsStore {
     private const val KEY_ONLY_YTM = "cfg_only_ytm"
     private const val KEY_GHOST_TOUCH_DEFAULT = "cfg_ghost_touch_default"
     private const val KEY_SHOW_NEXT_LINE = "cfg_show_next_line"
+    private const val KEY_SHOW_ORIGINAL_LYRICS = "cfg_show_original_lyrics"
+    private const val KEY_SHOW_TRANSLATED_LYRICS = "cfg_show_translated_lyrics"
 
     private const val DEFAULT_COLOR_HEX = "#FFE082"
     private val hexColorRegex = Regex("^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$")
@@ -85,15 +105,27 @@ object OverlaySettingsStore {
     private fun migrateIfNeeded(prefs: SharedPreferences) {
         val version = prefs.getInt(KEY_CONFIG_SCHEMA_VERSION, 0)
         if (version >= CURRENT_SCHEMA_VERSION) return
-        // One-time upgrade from v2.0/v2.1: switch pause behavior to auto-hide (1s) and enable YTM auto-start
-        // while preserving appearance, sync offset, API key, position, and size.
-        prefs.edit()
-            .putBoolean(KEY_AUTO_HIDE_ON_PAUSE, true)
-            .putInt(KEY_PAUSE_HIDE_DELAY_SEC, 1)
-            .putBoolean(KEY_AUTO_START_YTM, true)
-            .putBoolean(KEY_ONLY_YTM, true)
-            .putBoolean(KEY_GHOST_TOUCH_DEFAULT, false)
-            .putBoolean(KEY_SHOW_NEXT_LINE, false)
+        val editor = prefs.edit()
+        if (version < 2) {
+            // One-time upgrade from v2.0/v2.1: switch pause behavior to auto-hide (1s) and enable YTM auto-start
+            // while preserving appearance, sync offset, API key, position, and size.
+            editor
+                .putBoolean(KEY_AUTO_HIDE_ON_PAUSE, true)
+                .putInt(KEY_PAUSE_HIDE_DELAY_SEC, 1)
+                .putBoolean(KEY_AUTO_START_YTM, true)
+                .putBoolean(KEY_ONLY_YTM, true)
+                .putBoolean(KEY_GHOST_TOUCH_DEFAULT, false)
+                .putBoolean(KEY_SHOW_NEXT_LINE, false)
+        }
+        if (version < 3) {
+            // One-time upgrade to v2.4.0 independent dual-subtitle toggles, preserving all other prefs.
+            val oldMode = parseEnum(prefs.getString(KEY_DISPLAY_MODE, DisplayMode.AUTO.name), DisplayMode.AUTO)
+            val showOriginal = oldMode != DisplayMode.TURKISH_ONLY
+            editor
+                .putBoolean(KEY_SHOW_ORIGINAL_LYRICS, showOriginal)
+                .putBoolean(KEY_SHOW_TRANSLATED_LYRICS, true)
+        }
+        editor
             .putInt(KEY_CONFIG_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
             .apply()
     }
@@ -111,6 +143,8 @@ object OverlaySettingsStore {
         val onlyYtm = prefs.getBoolean(KEY_ONLY_YTM, true)
         val ghostDefault = prefs.getBoolean(KEY_GHOST_TOUCH_DEFAULT, false)
         val showNextLine = prefs.getBoolean(KEY_SHOW_NEXT_LINE, false)
+        val showOriginal = prefs.getBoolean(KEY_SHOW_ORIGINAL_LYRICS, true)
+        val showTranslated = prefs.getBoolean(KEY_SHOW_TRANSLATED_LYRICS, true)
 
         return sanitize(
             OverlayConfig(
@@ -125,7 +159,9 @@ object OverlaySettingsStore {
                 autoStartOnYouTubeMusic = autoStartYtm,
                 onlyYouTubeMusic = onlyYtm,
                 ghostTouchThroughByDefault = ghostDefault,
-                showNextLinePreview = showNextLine
+                showNextLinePreview = showNextLine,
+                showOriginalLyrics = showOriginal,
+                showTranslatedLyrics = showTranslated
             )
         )
     }
@@ -144,11 +180,13 @@ object OverlaySettingsStore {
             .putBoolean(KEY_ONLY_YTM, config.onlyYouTubeMusic)
             .putBoolean(KEY_GHOST_TOUCH_DEFAULT, config.ghostTouchThroughByDefault)
             .putBoolean(KEY_SHOW_NEXT_LINE, config.showNextLinePreview)
+            .putBoolean(KEY_SHOW_ORIGINAL_LYRICS, config.showOriginalLyrics)
+            .putBoolean(KEY_SHOW_TRANSLATED_LYRICS, config.showTranslatedLyrics)
             .putInt(KEY_CONFIG_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
             .apply()
     }
 
-    private fun sanitize(config: OverlayConfig): OverlayConfig {
+    internal fun sanitize(config: OverlayConfig): OverlayConfig {
         val color = config.translationColorHex.trim().uppercase()
             .takeIf { hexColorRegex.matches(it) } ?: DEFAULT_COLOR_HEX
         val opacity = if (config.textOpacity.isFinite()) {
@@ -156,11 +194,18 @@ object OverlaySettingsStore {
         } else {
             1.0f
         }
+        val (safeOriginal, safeTranslated) = if (!config.showOriginalLyrics && !config.showTranslatedLyrics) {
+            true to true
+        } else {
+            config.showOriginalLyrics to config.showTranslatedLyrics
+        }
         return config.copy(
             translationColorHex = color,
             textOpacity = opacity,
             pauseHideDelaySec = config.pauseHideDelaySec.coerceIn(1, 30),
-            syncOffsetMs = config.syncOffsetMs.coerceIn(-2000L, 2000L)
+            syncOffsetMs = config.syncOffsetMs.coerceIn(-2000L, 2000L),
+            showOriginalLyrics = safeOriginal,
+            showTranslatedLyrics = safeTranslated
         )
     }
 

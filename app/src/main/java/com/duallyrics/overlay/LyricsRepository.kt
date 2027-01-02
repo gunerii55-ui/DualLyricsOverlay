@@ -5,15 +5,17 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
@@ -30,6 +32,12 @@ class LyricsRepository(private val context: Context) {
     companion object {
         private const val TAG = "DualLyricsRepo"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private const val GTX_TRANSLATE_URL =
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=tr&dt=t"
+        private const val GTX_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        private const val YTM_PRIORITY_TIMEOUT_MS = 4_000L
+        private const val YTM_LATE_FALLBACK_TIMEOUT_MS = 4_000L
         private val MODEL_WATERFALL = listOf(
             "gemini-2.5-flash" to true,
             "gemini-2.5-flash-lite" to true,
@@ -41,6 +49,85 @@ class LyricsRepository(private val context: Context) {
             "HARM_CATEGORY_SEXUALLY_EXPLICIT",
             "HARM_CATEGORY_DANGEROUS_CONTENT"
         )
+
+        internal fun pickBestLrclibCandidate(
+            jsonBody: String,
+            targetDurSec: Long,
+            filterArtist: String?,
+            filterTitle: String? = null
+        ): LrclibResult {
+            return try {
+                val arr = JSONArray(jsonBody)
+                var bestSynced3s: Pair<Long, String>? = null
+                var bestSynced10s: Pair<Long, String>? = null
+                var bestPlain10s: Pair<Long, String>? = null
+                var bestPlainOverall: Pair<Long, String>? = null
+                var firstSyncedNoDur: String? = null
+                var firstPlainNoDur: String? = null
+
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (!filterArtist.isNullOrBlank()) {
+                        val candArtist = obj.optString("artistName", "")
+                        if (!TrackMetadataCleaner.artistMatches(filterArtist, candArtist)) {
+                            continue
+                        }
+                    }
+                    if (!filterTitle.isNullOrBlank()) {
+                        val candTitle = obj.optString("trackName", "")
+                        if (!TrackMetadataCleaner.titleMatches(filterTitle, candTitle)) {
+                            continue
+                        }
+                    }
+
+                    val synced = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() }
+                    val plain = obj.optString("plainLyrics", "").takeIf { it.isNotBlank() }
+                    if (synced == null && plain == null) continue
+
+                    if (targetDurSec <= 0L) {
+                        if (synced != null && firstSyncedNoDur == null) {
+                            firstSyncedNoDur = synced
+                        }
+                        if (plain != null && firstPlainNoDur == null) {
+                            firstPlainNoDur = plain
+                        }
+                        continue
+                    }
+
+                    val candDur = obj.optDouble("duration", -1.0).toLong()
+                    val diff = if (candDur > 0L) abs(candDur - targetDurSec) else Long.MAX_VALUE / 2
+
+                    // Strict synced duration guard: reject synced LRC candidates with diff > 10s
+                    if (synced != null) {
+                        if (diff <= 3L && (bestSynced3s == null || diff < bestSynced3s.first)) {
+                            bestSynced3s = diff to synced
+                        } else if (diff <= 10L && (bestSynced10s == null || diff < bestSynced10s.first)) {
+                            bestSynced10s = diff to synced
+                        }
+                    }
+                    if (plain != null) {
+                        if (bestPlainOverall == null || diff < bestPlainOverall.first) {
+                            bestPlainOverall = diff to plain
+                        }
+                        if (diff <= 10L && (bestPlain10s == null || diff < bestPlain10s.first)) {
+                            bestPlain10s = diff to plain
+                        }
+                    }
+                }
+
+                if (targetDurSec <= 0L) {
+                    LrclibResult(syncedLrc = firstSyncedNoDur, plainLyrics = firstPlainNoDur)
+                } else {
+                    LrclibResult(
+                        syncedLrc = bestSynced3s?.second ?: bestSynced10s?.second,
+                        plainLyrics = bestPlain10s?.second ?: bestPlainOverall?.second
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed parsing /api/search response", e)
+                LrclibResult(null, null)
+            }
+        }
     }
 
     private val db = LyricsCacheDb(context)
@@ -53,13 +140,20 @@ class LyricsRepository(private val context: Context) {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+    private val gtxHttp = geminiHttp.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .build()
     private val ytmClient = YouTubeMusicLyricsClient(lyricsHttp)
 
     suspend fun loadTrackLyrics(
         track: TrackInfo,
         onOriginalReady: (List<LyricLine>) -> Unit,
         onTranslationReady: (List<LyricLine>) -> Unit,
-        onNotFound: () -> Unit = {}
+        onNotFound: () -> Unit = {},
+        needTranslation: Boolean = true,
+        onSyncStatus: (Boolean) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
         val candidates = TrackMetadataCleaner.extractSearchCandidates(track.title, track.artist)
         val primaryCandidate = candidates.first()
@@ -67,7 +161,7 @@ class LyricsRepository(private val context: Context) {
 
         // 1. Offline SQLite cache (0ms)
         val cached = try {
-            db.getLyrics(cleanTrack.cacheKey)
+            db.getLyrics(cleanTrack.cacheKey)?.takeIf { c -> c.lines.any { it.original.isNotBlank() } }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -76,18 +170,43 @@ class LyricsRepository(private val context: Context) {
         }
 
         if (cached != null) {
-            val (lines, hasTranslation) = cached
+            val lines = cached.lines
+            val level = cached.translationLevel
+            val isSynced = cached.isSynced
             val isTurkish = TrackMetadataCleaner.isLikelyTurkish(lines)
-            onOriginalReady(lines)
-            if (hasTranslation || isTurkish) {
+            onSyncStatus(isSynced)
+            if (level >= LyricsCacheDb.LEVEL_AUTO_FREE) {
+                onOriginalReady(lines)
                 onTranslationReady(lines)
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val apiKey = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
+                if (needTranslation && !isTurkish && level == LyricsCacheDb.LEVEL_AUTO_FREE && apiKey.isNotBlank()) {
+                    translateAndCache(
+                        track = cleanTrack,
+                        lines = lines,
+                        onTranslationReady = onTranslationReady,
+                        needTranslation = true,
+                        geminiOnlyUpgrade = true,
+                        isSynced = isSynced
+                    )
+                }
                 return@withContext
             }
-            translateAndCache(cleanTrack, lines, onTranslationReady)
+
+            onOriginalReady(lines)
+            if (needTranslation && !isTurkish) {
+                translateAndCache(
+                    track = cleanTrack,
+                    lines = lines,
+                    onTranslationReady = onTranslationReady,
+                    needTranslation = true,
+                    isSynced = isSynced
+                )
+            }
             return@withContext
         }
 
-        // 2. True first-synced-wins parallel race: LRCLIB vs YTM InnerTube
+        // 2. Parallel lookup preferring YouTube Music's own timedLyricsData (exact audio master sync)
         val fetchOutcome = supervisorScope {
             val lrcDeferred = async {
                 try {
@@ -110,44 +229,63 @@ class LyricsRepository(private val context: Context) {
                 }
             }
 
-            var winnerSynced: List<LyricLine>? = null
-            var lrcPlain: String? = null
-            var ytmPlain: String? = null
-
-            val remaining = mutableSetOf("lrc", "ytm")
-            while (remaining.isNotEmpty() && winnerSynced == null) {
-                val (source, synced, plain) = select<Triple<String, List<LyricLine>?, String?>> {
-                    if ("lrc" in remaining) {
-                        lrcDeferred.onAwait { res ->
-                            val parsed = res.syncedLrc?.takeIf { it.isNotBlank() }
-                                ?.let { LrcParser.parse(it) }
-                                ?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
-                            Triple("lrc", parsed, res.plainLyrics?.takeIf { it.isNotBlank() })
-                        }
-                    }
-                    if ("ytm" in remaining) {
-                        ytmDeferred.onAwait { res ->
-                            val parsed = res?.syncedLines?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
-                            Triple("ytm", parsed, res?.plainText?.takeIf { it.isNotBlank() })
-                        }
-                    }
-                }
-                remaining.remove(source)
-                if (source == "lrc") lrcPlain = plain else ytmPlain = plain
-                if (synced != null) {
-                    winnerSynced = synced
-                }
+            val ytmRes = withTimeoutOrNull(YTM_PRIORITY_TIMEOUT_MS) {
+                ytmDeferred.await()
             }
+            val ytmSynced = ytmRes?.syncedLines?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
+            val ytmPlain = ytmRes?.plainText?.takeIf { it.isNotBlank() }
 
-            if (winnerSynced != null) {
+            if (ytmSynced != null) {
                 lrcDeferred.cancel()
-                ytmDeferred.cancel()
+                return@supervisorScope FetchOutcome(
+                    syncedLines = ytmSynced,
+                    lrcPlain = null,
+                    ytmPlain = null
+                )
             }
-            FetchOutcome(winnerSynced, lrcPlain, ytmPlain)
+
+            val lrcRes = try {
+                lrcDeferred.await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "LRCLIB await failed", e)
+                LrclibResult(null, null)
+            }
+            val lrcSynced = lrcRes.syncedLrc?.takeIf { it.isNotBlank() }
+                ?.let { LrcParser.parse(it) }
+                ?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
+            val lrcPlain = lrcRes.plainLyrics?.takeIf { it.isNotBlank() }
+
+            if (lrcSynced != null) {
+                ytmDeferred.cancel()
+                return@supervisorScope FetchOutcome(
+                    syncedLines = lrcSynced,
+                    lrcPlain = lrcPlain,
+                    ytmPlain = ytmPlain
+                )
+            }
+
+            val lateYtmRes = if (ytmRes == null && ytmDeferred.isActive) {
+                withTimeoutOrNull(YTM_LATE_FALLBACK_TIMEOUT_MS) {
+                    ytmDeferred.await()
+                }
+            } else {
+                null
+            }
+            val lateYtmSynced = lateYtmRes?.syncedLines?.takeIf { lines -> lines.any { it.original.isNotBlank() } }
+            val finalYtmPlain = ytmPlain ?: lateYtmRes?.plainText?.takeIf { it.isNotBlank() }
+
+            FetchOutcome(
+                syncedLines = lateYtmSynced,
+                lrcPlain = lrcPlain,
+                ytmPlain = finalYtmPlain
+            )
         }
 
-        // 3. Tier 3: Graceful plain-lyrics paced fallback (prefer YTM plain, else LRCLIB plain)
+        // 3. Tier 3: Graceful plain-lyrics weighted pacing fallback (prefer YTM plain, else LRCLIB plain)
         var resolvedLines: List<LyricLine>? = fetchOutcome.syncedLines
+        val isSynced = resolvedLines != null
         if (resolvedLines == null) {
             val plainFallback = fetchOutcome.ytmPlain ?: fetchOutcome.lrcPlain
             if (!plainFallback.isNullOrBlank()) {
@@ -165,24 +303,40 @@ class LyricsRepository(private val context: Context) {
 
         val isTurkishSong = TrackMetadataCleaner.isLikelyTurkish(resolvedLines)
         try {
-            db.saveLyrics(cleanTrack.cacheKey, resolvedLines, hasTranslation = isTurkishSong)
+            db.saveLyrics(
+                trackKey = cleanTrack.cacheKey,
+                lines = resolvedLines,
+                translationLevel = if (isTurkishSong) {
+                    LyricsCacheDb.LEVEL_AI_OR_TURKISH
+                } else {
+                    LyricsCacheDb.LEVEL_NONE
+                },
+                isSynced = isSynced
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Cache write failed for ${cleanTrack.cacheKey}", e)
         }
 
-        // Show original lines immediately even on slow connections
+        // Report sync precision and show original lines immediately even on slow connections
+        onSyncStatus(isSynced)
         onOriginalReady(resolvedLines)
 
-        // Skip redundant AI translation when the song is already Turkish
-        if (isTurkishSong) return@withContext
+        // Skip redundant translation when the song is already Turkish or disabled
+        if (isTurkishSong || !needTranslation) return@withContext
 
-        // 5. Whole-song contextual idiomatic AI translation
-        translateAndCache(cleanTrack, resolvedLines, onTranslationReady)
+        // 5. Whole-song translation (Gemini AI if key set, automatic free GTX fallback)
+        translateAndCache(
+            track = cleanTrack,
+            lines = resolvedLines,
+            onTranslationReady = onTranslationReady,
+            needTranslation = true,
+            isSynced = isSynced
+        )
     }
 
-    private data class LrclibResult(
+    internal data class LrclibResult(
         val syncedLrc: String?,
         val plainLyrics: String?
     )
@@ -304,88 +458,15 @@ class LyricsRepository(private val context: Context) {
             val obj = JSONObject(getBody)
             val synced = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() }
             val plain = obj.optString("plainLyrics", "").takeIf { it.isNotBlank() }
-            LrclibResult(syncedLrc = synced, plainLyrics = plain)
+            val candDur = obj.optDouble("duration", -1.0).toLong()
+            val validSynced = if (durSec > 0L && candDur > 0L && abs(candDur - durSec) > 10L) {
+                null
+            } else {
+                synced
+            }
+            LrclibResult(syncedLrc = validSynced, plainLyrics = plain)
         } catch (e: Exception) {
             Log.w(TAG, "Failed parsing /api/get response", e)
-            LrclibResult(null, null)
-        }
-    }
-
-    private fun pickBestLrclibCandidate(
-        jsonBody: String,
-        targetDurSec: Long,
-        filterArtist: String?,
-        filterTitle: String? = null
-    ): LrclibResult {
-        return try {
-            val arr = JSONArray(jsonBody)
-            var bestSyncedWithinWindow: Pair<Long, String>? = null
-            var bestSyncedOverall: Pair<Long, String>? = null
-            var bestPlainWithinWindow: Pair<Long, String>? = null
-            var bestPlainOverall: Pair<Long, String>? = null
-            var firstSyncedNoDur: String? = null
-            var firstPlainNoDur: String? = null
-
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (!filterArtist.isNullOrBlank()) {
-                    val candArtist = obj.optString("artistName", "")
-                    if (!TrackMetadataCleaner.artistMatches(filterArtist, candArtist)) {
-                        continue
-                    }
-                }
-                if (!filterTitle.isNullOrBlank()) {
-                    val candTitle = obj.optString("trackName", "")
-                    if (!TrackMetadataCleaner.titleMatches(filterTitle, candTitle)) {
-                        continue
-                    }
-                }
-
-                val synced = obj.optString("syncedLyrics", "").takeIf { it.isNotBlank() }
-                val plain = obj.optString("plainLyrics", "").takeIf { it.isNotBlank() }
-                if (synced == null && plain == null) continue
-
-                if (targetDurSec <= 0L) {
-                    if (synced != null && firstSyncedNoDur == null) {
-                        firstSyncedNoDur = synced
-                    }
-                    if (plain != null && firstPlainNoDur == null) {
-                        firstPlainNoDur = plain
-                    }
-                    continue
-                }
-
-                val candDur = obj.optDouble("duration", -1.0).toLong()
-                val diff = if (candDur > 0L) abs(candDur - targetDurSec) else Long.MAX_VALUE / 2
-
-                if (synced != null) {
-                    if (bestSyncedOverall == null || diff < bestSyncedOverall.first) {
-                        bestSyncedOverall = diff to synced
-                    }
-                    if (diff <= 8L && (bestSyncedWithinWindow == null || diff < bestSyncedWithinWindow.first)) {
-                        bestSyncedWithinWindow = diff to synced
-                    }
-                }
-                if (plain != null) {
-                    if (bestPlainOverall == null || diff < bestPlainOverall.first) {
-                        bestPlainOverall = diff to plain
-                    }
-                    if (diff <= 8L && (bestPlainWithinWindow == null || diff < bestPlainWithinWindow.first)) {
-                        bestPlainWithinWindow = diff to plain
-                    }
-                }
-            }
-
-            if (targetDurSec <= 0L) {
-                LrclibResult(syncedLrc = firstSyncedNoDur, plainLyrics = firstPlainNoDur)
-            } else {
-                LrclibResult(
-                    syncedLrc = bestSyncedWithinWindow?.second ?: bestSyncedOverall?.second,
-                    plainLyrics = bestPlainWithinWindow?.second ?: bestPlainOverall?.second
-                )
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed parsing /api/search response", e)
             LrclibResult(null, null)
         }
     }
@@ -433,22 +514,224 @@ class LyricsRepository(private val context: Context) {
         })
     }
 
-    private fun translateAndCache(
+    private data class HttpPostResponse(
+        val code: Int,
+        val body: String,
+        val isSuccessful: Boolean
+    )
+
+    private suspend fun executePost(
+        client: OkHttpClient,
+        url: String,
+        body: RequestBody,
+        userAgent: String? = null
+    ): HttpPostResponse? = suspendCancellableCoroutine { cont ->
+        val builder = Request.Builder()
+            .url(url)
+            .post(body)
+        if (!userAgent.isNullOrBlank()) {
+            builder.header("User-Agent", userAgent)
+        }
+        val call = client.newCall(builder.build())
+        cont.invokeOnCancellation {
+            call.cancel()
+        }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    if (!call.isCanceled()) {
+                        Log.w(TAG, "HTTP POST failed: $url", e)
+                    }
+                    cont.resume(null)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val result = response.use { resp ->
+                        HttpPostResponse(
+                            code = resp.code,
+                            body = resp.body?.string().orEmpty(),
+                            isSuccessful = resp.isSuccessful
+                        )
+                    }
+                    if (cont.isActive) {
+                        cont.resume(result)
+                    }
+                } catch (e: CancellationException) {
+                    if (cont.isActive) {
+                        cont.cancel(e)
+                    }
+                } catch (e: Exception) {
+                    if (cont.isActive) {
+                        if (!call.isCanceled()) {
+                            Log.w(TAG, "HTTP POST response read failed: $url", e)
+                        }
+                        cont.resume(null)
+                    }
+                }
+            }
+        })
+    }
+
+    private suspend fun translateAndCache(
         track: TrackInfo,
         lines: List<LyricLine>,
-        onTranslationReady: (List<LyricLine>) -> Unit
+        onTranslationReady: (List<LyricLine>) -> Unit,
+        needTranslation: Boolean = true,
+        geminiOnlyUpgrade: Boolean = false,
+        isSynced: Boolean = true
     ) {
+        if (!needTranslation) return
+        if (lines.none { it.original.isNotBlank() }) return
+
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val apiKey = prefs.getString(KEY_GEMINI_API_KEY, "")?.trim().orEmpty()
-        if (apiKey.isBlank()) return
 
+        if (apiKey.isNotBlank()) {
+            val geminiMerged = translateWithGemini(track, lines, apiKey)
+            if (geminiMerged != null) {
+                try {
+                    db.saveLyrics(
+                        trackKey = track.cacheKey,
+                        lines = geminiMerged,
+                        translationLevel = LyricsCacheDb.LEVEL_AI_OR_TURKISH,
+                        isSynced = isSynced
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed saving Gemini translations to cache", e)
+                }
+                onTranslationReady(geminiMerged)
+                return
+            }
+        }
+
+        if (geminiOnlyUpgrade) return
+
+        val gtxMerged = translateWithFreeGtx(lines)
+        if (gtxMerged != null) {
+            try {
+                db.saveLyrics(
+                    trackKey = track.cacheKey,
+                    lines = gtxMerged,
+                    translationLevel = LyricsCacheDb.LEVEL_AUTO_FREE,
+                    isSynced = isSynced
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed saving GTX translations to cache", e)
+            }
+            onTranslationReady(gtxMerged)
+        } else {
+            Log.w(TAG, "Auto GTX translation produced no translations for ${track.cacheKey}")
+        }
+    }
+
+    private suspend fun translateWithFreeGtx(lines: List<LyricLine>): List<LyricLine>? {
+        val rawOriginals = lines.map { it.original.trim() }.filter { it.isNotEmpty() }
+        if (rawOriginals.isEmpty()) return null
+
+        val chunks = GtxTranslateParser.chunkUniqueLines(rawOriginals)
+        if (chunks.isEmpty()) return null
+
+        val translations = HashMap<String, String>(rawOriginals.size)
+        for (chunk in chunks) {
+            translateGtxChunkRecursive(chunk, translations)
+        }
+        if (translations.isEmpty()) return null
+
+        val merged = lines.map { line ->
+            val key = line.original.trim()
+            val tr = if (key.isEmpty()) {
+                null
+            } else {
+                translations[key]?.takeIf {
+                    it.isNotEmpty() && !it.equals(key, ignoreCase = true)
+                }
+            }
+            line.copy(turkish = tr)
+        }
+
+        return merged.takeIf { list -> list.any { !it.turkish.isNullOrBlank() } }
+    }
+
+    private suspend fun translateGtxChunkRecursive(
+        chunk: List<String>,
+        outMap: MutableMap<String, String>
+    ) {
+        if (chunk.isEmpty()) return
+        val translatedText = requestGtxTranslation(chunk.joinToString("\n")) ?: return
+        val outLines = translatedText
+            .replace("\r\n", "\n")
+            .trim('\r', '\n')
+            .split('\n')
+            .map { it.trim() }
+
+        if (outLines.size == chunk.size) {
+            for (i in chunk.indices) {
+                val src = chunk[i]
+                val dst = outLines[i]
+                if (dst.isNotEmpty() && !dst.equals(src, ignoreCase = true)) {
+                    outMap[src] = dst
+                }
+            }
+            return
+        }
+
+        if (chunk.size == 1) {
+            val joined = outLines.filter { it.isNotEmpty() }.joinToString(" ").trim()
+            val src = chunk[0]
+            if (joined.isNotEmpty() && !joined.equals(src, ignoreCase = true)) {
+                outMap[src] = joined
+            }
+            return
+        }
+
+        Log.w(TAG, "GTX line count mismatch (${outLines.size} != ${chunk.size}); splitting chunk")
+        val mid = chunk.size / 2
+        translateGtxChunkRecursive(chunk.subList(0, mid), outMap)
+        translateGtxChunkRecursive(chunk.subList(mid, chunk.size), outMap)
+    }
+
+    private suspend fun requestGtxTranslation(text: String): String? {
+        if (text.isBlank()) return null
+        val formBody = FormBody.Builder()
+            .add("q", text)
+            .build()
+        val resp = executePost(
+            client = gtxHttp,
+            url = GTX_TRANSLATE_URL,
+            body = formBody,
+            userAgent = GTX_USER_AGENT
+        ) ?: return null
+
+        if (!resp.isSuccessful) {
+            Log.w(TAG, "GTX HTTP ${resp.code}")
+            return null
+        }
+
+        val parsed = GtxTranslateParser.parseTranslatedText(resp.body)
+        if (parsed == null) {
+            Log.w(TAG, "Failed parsing GTX translation payload")
+        }
+        return parsed
+    }
+
+    private suspend fun translateWithGemini(
+        track: TrackInfo,
+        lines: List<LyricLine>,
+        apiKey: String
+    ): List<LyricLine>? {
         val numberedInput = JSONArray()
         lines.forEachIndexed { idx, line ->
             if (line.original.isNotBlank()) {
                 numberedInput.put(JSONObject().put("i", idx).put("text", line.original))
             }
         }
-        if (numberedInput.length() == 0) return
+        if (numberedInput.length() == 0) return null
 
         val systemText = """
             Sen usta bir şarkı sözü çevirmenisin.
@@ -489,134 +772,155 @@ class LyricsRepository(private val context: Context) {
             )
         }
 
+        val inputJson = numberedInput.toString()
+
         for ((model, supportsThinkingConfig) in MODEL_WATERFALL) {
-            val generationConfig = JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("responseSchema", responseSchema)
-                put("temperature", 0.25)
-                if (supportsThinkingConfig) {
-                    put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
-                }
-            }
-
-            val payload = JSONObject().apply {
-                put(
-                    "systemInstruction",
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(JSONObject().put("text", systemText))
-                    )
-                )
-                put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(
-                                JSONObject().put("text", numberedInput.toString())
-                            )
-                        )
-                    )
-                )
-                put("generationConfig", generationConfig)
-                put("safetySettings", safetySettings)
-            }
-
             val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
-            val result = callGeminiOnce(url, payload.toString(), lines, track.cacheKey)
+            val payload = buildGeminiPayload(
+                systemText = systemText,
+                inputJson = inputJson,
+                responseSchema = responseSchema,
+                safetySettings = safetySettings,
+                includeThinkingConfig = supportsThinkingConfig
+            )
+
+            var result = callGeminiOnce(url, payload, lines)
+            if (supportsThinkingConfig && result is GeminiCallResult.RetryNextModel && result.code == 400) {
+                Log.w(TAG, "Model $model returned HTTP 400 with thinkingConfig; retrying without thinkingConfig")
+                val fallbackPayload = buildGeminiPayload(
+                    systemText = systemText,
+                    inputJson = inputJson,
+                    responseSchema = responseSchema,
+                    safetySettings = safetySettings,
+                    includeThinkingConfig = false
+                )
+                result = callGeminiOnce(url, fallbackPayload, lines)
+            }
+
             when (result) {
-                is GeminiCallResult.Success -> {
-                    onTranslationReady(result.merged)
-                    return
-                }
+                is GeminiCallResult.Success -> return result.merged
                 is GeminiCallResult.RetryNextModel -> {
-                    Log.w(TAG, "Model $model returned HTTP ${result.code}, falling back")
+                    Log.w(TAG, "Model $model returned HTTP ${result.code}, trying next model")
                     continue
                 }
-                is GeminiCallResult.Abort -> {
-                    Log.w(TAG, "Aborting translation on $model: ${result.reason}")
-                    return
+                is GeminiCallResult.AuthFailure -> {
+                    Log.w(TAG, "Model $model returned HTTP ${result.code} (auth error), falling back to free GTX")
+                    return null
+                }
+                is GeminiCallResult.Failed -> {
+                    Log.w(TAG, "Model $model failed (${result.reason}), trying next model")
+                    continue
                 }
             }
         }
+        return null
+    }
+
+    private fun buildGeminiPayload(
+        systemText: String,
+        inputJson: String,
+        responseSchema: JSONObject,
+        safetySettings: JSONArray,
+        includeThinkingConfig: Boolean
+    ): String {
+        val generationConfig = JSONObject().apply {
+            put("responseMimeType", "application/json")
+            put("responseSchema", responseSchema)
+            put("temperature", 0.25)
+            if (includeThinkingConfig) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+        }
+
+        return JSONObject().apply {
+            put(
+                "systemInstruction",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("text", systemText))
+                )
+            )
+            put(
+                "contents",
+                JSONObject().put(
+                    "parts",
+                    JSONArray().put(
+                        JSONObject().put("text", inputJson)
+                    )
+                ).let { JSONArray().put(it) }
+            )
+            put("generationConfig", generationConfig)
+            put("safetySettings", safetySettings)
+        }.toString()
     }
 
     private sealed class GeminiCallResult {
         data class Success(val merged: List<LyricLine>) : GeminiCallResult()
         data class RetryNextModel(val code: Int) : GeminiCallResult()
-        data class Abort(val reason: String) : GeminiCallResult()
+        data class AuthFailure(val code: Int) : GeminiCallResult()
+        data class Failed(val reason: String) : GeminiCallResult()
     }
 
-    private fun callGeminiOnce(
+    private suspend fun callGeminiOnce(
         url: String,
         bodyJson: String,
-        originalLines: List<LyricLine>,
-        cacheKey: String
+        originalLines: List<LyricLine>
     ): GeminiCallResult {
         return try {
-            val req = Request.Builder()
-                .url(url)
-                .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
+            val resp = executePost(
+                client = geminiHttp,
+                url = url,
+                body = bodyJson.toRequestBody(JSON_MEDIA_TYPE)
+            ) ?: return GeminiCallResult.Failed("Network error")
 
-            geminiHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return if (resp.code == 404 || resp.code == 429 || resp.code == 503) {
-                        GeminiCallResult.RetryNextModel(resp.code)
-                    } else {
-                        GeminiCallResult.Abort("HTTP ${resp.code}")
-                    }
+            if (!resp.isSuccessful) {
+                return when (resp.code) {
+                    400, 404, 429, 503 -> GeminiCallResult.RetryNextModel(resp.code)
+                    401, 403 -> GeminiCallResult.AuthFailure(resp.code)
+                    else -> GeminiCallResult.Failed("HTTP ${resp.code}")
                 }
-
-                val bodyStr = resp.body?.string().orEmpty()
-                if (bodyStr.isBlank()) return GeminiCallResult.Abort("Empty body")
-
-                val root = JSONObject(bodyStr)
-                val candidates = root.optJSONArray("candidates")
-                if (candidates == null || candidates.length() == 0) {
-                    return GeminiCallResult.Abort("No candidates returned")
-                }
-
-                val parts = candidates.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                if (parts == null || parts.length() == 0) {
-                    return GeminiCallResult.Abort("No content parts")
-                }
-
-                val textOut = parts.optJSONObject(0)?.optString("text", "").orEmpty()
-                val trMap = GeminiResponseParser.parseTranslations(textOut)
-                if (trMap.isEmpty()) {
-                    return GeminiCallResult.Abort("Parsed empty translation map")
-                }
-
-                val merged = originalLines.mapIndexed { idx, line ->
-                    val candidateTr = trMap[idx]?.trim()
-                    val usefulTr = candidateTr?.takeIf {
-                        it.isNotEmpty() && !it.equals(line.original.trim(), ignoreCase = true)
-                    }
-                    line.copy(turkish = usefulTr)
-                }
-
-                if (merged.none { !it.turkish.isNullOrBlank() }) {
-                    return GeminiCallResult.Abort("No distinct Turkish lines produced")
-                }
-
-                try {
-                    db.saveLyrics(cacheKey, merged, hasTranslation = true)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed saving translated lyrics to cache", e)
-                }
-
-                GeminiCallResult.Success(merged)
             }
+
+            val bodyStr = resp.body
+            if (bodyStr.isBlank()) return GeminiCallResult.Failed("Empty body")
+
+            val root = JSONObject(bodyStr)
+            val candidates = root.optJSONArray("candidates")
+            if (candidates == null || candidates.length() == 0) {
+                return GeminiCallResult.Failed("No candidates returned")
+            }
+
+            val parts = candidates.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+            if (parts == null || parts.length() == 0) {
+                return GeminiCallResult.Failed("No content parts")
+            }
+
+            val textOut = parts.optJSONObject(0)?.optString("text", "").orEmpty()
+            val trMap = GeminiResponseParser.parseTranslations(textOut)
+            if (trMap.isEmpty()) {
+                return GeminiCallResult.Failed("Parsed empty translation map")
+            }
+
+            val merged = originalLines.mapIndexed { idx, line ->
+                val candidateTr = trMap[idx]?.trim()
+                val usefulTr = candidateTr?.takeIf {
+                    it.isNotEmpty() && !it.equals(line.original.trim(), ignoreCase = true)
+                }
+                line.copy(turkish = usefulTr)
+            }
+
+            if (merged.none { !it.turkish.isNullOrBlank() }) {
+                return GeminiCallResult.Failed("No distinct Turkish lines produced")
+            }
+
+            GeminiCallResult.Success(merged)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Gemini call failed", e)
-            GeminiCallResult.Abort(e.message ?: "Network error")
+            GeminiCallResult.Failed(e.message ?: "Parse or network error")
         }
     }
 
